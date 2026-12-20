@@ -1,7 +1,4 @@
-use crate::codec::sha256::Sha256;
-use crate::error::{Error, ErrorKind, Result};
-use crate::win::{self, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -10,9 +7,13 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::ptr;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::codec::sha256::Sha256;
+use crate::error::{Error, ErrorKind, Result};
+use crate::win::http::{self, Address, Request};
+use crate::win::{self, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/yuk7392/SourceManager/releases/latest";
 const RELEASE_FILE: &str = "sm.exe";
@@ -225,7 +226,7 @@ impl Target {
     fn locate(program: &Path) -> Result<Self> {
         let is_link = fs::symlink_metadata(program).is_ok_and(|data| data.is_symlink());
         let program = if is_link {
-            fs::canonicalize(program).map(without_verbatim_prefix)
+            fs::canonicalize(program).map(win::without_verbatim_prefix)
         } else {
             std::path::absolute(program)
         }
@@ -262,8 +263,6 @@ impl Target {
     }
 
     fn lock(&self) -> io::Result<File> {
-        const GENERIC_WRITE_AND_DELETE: u32 = 0x4001_0000;
-        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         let mut name = OsString::from_wide(&self.name);
         name.push(".update-lock");
 
@@ -271,9 +270,9 @@ impl Target {
             .write(true)
             .create(true)
             .truncate(false)
-            .access_mode(GENERIC_WRITE_AND_DELETE)
+            .access_mode(win::GENERIC_WRITE | win::ACCESS_DELETE)
             .share_mode(0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .custom_flags(win::FLAG_DELETE_ON_CLOSE)
             .open(self.folder.join(name))
     }
 
@@ -366,18 +365,6 @@ impl Target {
                 old_file.display()
             ))),
         }
-    }
-}
-
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let drive_path = path
-        .to_str()
-        .and_then(|text| text.strip_prefix(r"\\?\"))
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
-
-    match drive_path {
-        Some(rest) => PathBuf::from(rest),
-        None => path,
     }
 }
 
@@ -550,13 +537,12 @@ fn download(setup: &Setup, asset: &Asset, path: &Path) -> Result<()> {
 }
 
 fn verify(asset: &Asset, path: &Path) -> Result<File> {
-    const FILE_SHARE_READ_AND_DELETE: u32 = 5;
     let read_failure =
         |error: io::Error| unchanged(format!("받은 파일을 다시 읽지 못했습니다: {error}"));
     let mut file = while_held(&[ERROR_SHARING_VIOLATION], || {
         OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ_AND_DELETE)
+            .share_mode(win::SHARE_READ | win::SHARE_DELETE)
             .open(path)
     })
     .map_err(read_failure)?;
@@ -605,7 +591,7 @@ fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const LONGEST_REPLY: u64 = 4096;
     let deadline = Instant::now() + limit;
-    let mut child = without_error_windows(|| {
+    let mut child = win::without_error_windows(|| {
         while_held(&[ERROR_SHARING_VIOLATION], || {
             Command::new(program)
                 .arg("--version")
@@ -654,110 +640,6 @@ fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> 
     Ok(reply.lines().next().unwrap_or_default().to_string())
 }
 
-fn without_error_windows<T>(action: impl FnOnce() -> T) -> T {
-    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
-    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
-    let before = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    let result = action();
-    unsafe { SetErrorMode(before) };
-
-    result
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetErrorMode(mode: u32) -> u32;
-    fn LoadLibraryExW(name: *const u16, reserved: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetProcAddress(library: *mut c_void, name: *const u8) -> *const c_void;
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    OsStr::new(text).encode_wide().chain([0]).collect()
-}
-
-macro_rules! winhttp_functions {
-    ($($field:ident = $name:literal ($($argument:ty),*) -> $result:ty;)*) => {
-        #[derive(Clone, Copy)]
-        struct WinHttp {
-            $($field: unsafe extern "system" fn($($argument),*) -> $result,)*
-        }
-
-        impl WinHttp {
-            fn load() -> Option<Self> {
-                const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
-                let name = wide("winhttp.dll");
-                let library = unsafe {
-                    LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-                };
-                if library.is_null() {
-                    return None;
-                }
-
-                Some(Self {
-                    $($field: unsafe {
-                        let address =
-                            GetProcAddress(library, concat!($name, "\0").as_ptr());
-                        if address.is_null() {
-                            return None;
-                        }
-
-                        std::mem::transmute::<
-                            *const c_void,
-                            unsafe extern "system" fn($($argument),*) -> $result,
-                        >(address)
-                    },)*
-                })
-            }
-        }
-    };
-}
-
-type Internet = *mut c_void;
-
-winhttp_functions! {
-    open = "WinHttpOpen"(*const u16, u32, *const u16, *const u16, u32) -> Internet;
-    set_timeouts = "WinHttpSetTimeouts"(Internet, i32, i32, i32, i32) -> i32;
-    set_option = "WinHttpSetOption"(Internet, u32, *const u32, u32) -> i32;
-    connect = "WinHttpConnect"(Internet, *const u16, u16, u32) -> Internet;
-    open_request = "WinHttpOpenRequest"(
-        Internet, *const u16, *const u16, *const u16, *const u16, *const *const u16, u32
-    ) -> Internet;
-    send_request = "WinHttpSendRequest"(
-        Internet, *const u16, u32, *const c_void, u32, u32, usize
-    ) -> i32;
-    receive_response = "WinHttpReceiveResponse"(Internet, *mut c_void) -> i32;
-    query_headers = "WinHttpQueryHeaders"(
-        Internet, u32, *const u16, *mut u32, *mut u32, *mut u32
-    ) -> i32;
-    query_data_available = "WinHttpQueryDataAvailable"(Internet, *mut u32) -> i32;
-    read_data = "WinHttpReadData"(Internet, *mut u8, u32, *mut u32) -> i32;
-    close_handle = "WinHttpCloseHandle"(Internet) -> i32;
-}
-
-struct InternetHandle {
-    raw: Internet,
-    close: unsafe extern "system" fn(Internet) -> i32,
-}
-
-impl InternetHandle {
-    fn new(winhttp: &WinHttp, raw: Internet) -> Result<Self> {
-        if raw.is_null() {
-            return Err(last_network_failure());
-        }
-
-        Ok(Self {
-            raw,
-            close: winhttp.close_handle,
-        })
-    }
-}
-
-impl Drop for InternetHandle {
-    fn drop(&mut self) {
-        unsafe { (self.close)(self.raw) };
-    }
-}
-
 enum Arrival {
     Status(u32),
     Part(Vec<u8>),
@@ -774,17 +656,15 @@ struct Response {
 impl Response {
     fn open(url: &str, plain_http: bool, limits: &Limits) -> Result<Self> {
         const PARTS_IN_FLIGHT: usize = 8;
-        let is_allowed = Address::parse(url).is_some_and(|address| address.secure || plain_http);
-        if !is_allowed {
-            return Err(Error::stopped("받을 주소가 올바른 HTTPS 주소가 아닙니다."));
-        }
+        let address = Address::parse(url)
+            .filter(|address| address.secure || plain_http)
+            .ok_or_else(|| Error::stopped("받을 주소가 올바른 HTTPS 주소가 아닙니다."))?;
 
         let (sender, arrivals) = mpsc::sync_channel(PARTS_IN_FLIGHT);
-        let url = url.to_string();
         let silence = limits.silence;
         std::thread::spawn(move || {
-            if let Err(error) = Exchange::run(&url, silence, &sender) {
-                let _ = sender.send(Err(error));
+            if let Err(error) = exchange(&address, silence, &sender) {
+                let _ = sender.send(Err(network_failure(&error)));
             }
         });
 
@@ -796,7 +676,7 @@ impl Response {
         };
         match response.next_arrival()? {
             Arrival::Status(status) => response.status = status,
-            Arrival::Part(_) | Arrival::End => return Err(network_failure(0)),
+            Arrival::Part(_) | Arrival::End => return Err(timed_out()),
         }
 
         Ok(response)
@@ -812,222 +692,59 @@ impl Response {
     fn next_arrival(&self) -> Result<Arrival> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(network_failure(ERROR_WINHTTP_TIMEOUT));
+            return Err(timed_out());
         }
 
         self.arrivals
             .recv_timeout(self.silence.min(remaining))
-            .unwrap_or_else(|_| Err(network_failure(ERROR_WINHTTP_TIMEOUT)))
+            .unwrap_or_else(|_| Err(timed_out()))
     }
 }
 
-struct Exchange {
-    request: InternetHandle,
-    _connection: InternetHandle,
-    _session: InternetHandle,
-    winhttp: WinHttp,
-}
-
-impl Exchange {
-    fn run(url: &str, silence: Duration, sender: &mpsc::SyncSender<Result<Arrival>>) -> Result<()> {
-        let exchange = Self::begin(url, silence)?;
-        let mut arrival = Arrival::Status(exchange.status()?);
-        loop {
-            let is_end = matches!(arrival, Arrival::End);
-            if sender.send(Ok(arrival)).is_err() || is_end {
-                return Ok(());
-            }
-
-            let part = exchange.read()?;
-            arrival = if part.is_empty() {
-                Arrival::End
-            } else {
-                Arrival::Part(part)
-            };
+fn exchange(
+    address: &Address,
+    silence: Duration,
+    arrivals: &mpsc::SyncSender<Result<Arrival>>,
+) -> io::Result<()> {
+    let request = Request::send(address, USER_AGENT, silence)?;
+    let mut arrival = Arrival::Status(request.status()?);
+    loop {
+        let is_end = matches!(arrival, Arrival::End);
+        if arrivals.send(Ok(arrival)).is_err() || is_end {
+            return Ok(());
         }
-    }
 
-    fn begin(url: &str, silence: Duration) -> Result<Self> {
-        const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-        const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
-        const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-        const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
-        const WINHTTP_DISABLE_COOKIES: u32 = 1;
-        const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-
-        let address = Address::parse(url).ok_or_else(|| network_failure(0))?;
-        let winhttp = WinHttp::load().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Io,
-                "Windows의 통신 기능(winhttp.dll)을 쓸 수 없습니다.",
-            )
-        })?;
-
-        let agent = wide(USER_AGENT);
-        let session = InternetHandle::new(&winhttp, unsafe {
-            (winhttp.open)(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                ptr::null(),
-                ptr::null(),
-                0,
-            )
-        })?;
-        let silence = silence.as_millis() as i32;
-        succeeded(unsafe {
-            (winhttp.set_timeouts)(session.raw, silence, silence, silence, silence)
-        })?;
-
-        let host = wide(address.host);
-        let connection = InternetHandle::new(&winhttp, unsafe {
-            (winhttp.connect)(session.raw, host.as_ptr(), address.port, 0)
-        })?;
-        let path = wide(address.path);
-        let flags = if address.secure {
-            WINHTTP_FLAG_SECURE
+        let part = request.read()?;
+        arrival = if part.is_empty() {
+            Arrival::End
         } else {
-            0
+            Arrival::Part(part)
         };
-        let request = InternetHandle::new(&winhttp, unsafe {
-            (winhttp.open_request)(
-                connection.raw,
-                ptr::null(),
-                path.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                flags,
-            )
-        })?;
-
-        for (option, value) in [
-            (
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-            ),
-            (WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES),
-        ] {
-            succeeded(unsafe { (winhttp.set_option)(request.raw, option, &value, 4) })?;
-        }
-
-        succeeded(unsafe {
-            (winhttp.send_request)(request.raw, ptr::null(), 0, ptr::null(), 0, 0, 0)
-        })?;
-        succeeded(unsafe { (winhttp.receive_response)(request.raw, ptr::null_mut()) })?;
-
-        Ok(Self {
-            request,
-            _connection: connection,
-            _session: session,
-            winhttp,
-        })
-    }
-
-    fn status(&self) -> Result<u32> {
-        const WINHTTP_QUERY_STATUS_CODE_AS_NUMBER: u32 = 0x2000_0000 | 19;
-        let mut status = 0;
-        let mut status_size = 4;
-        succeeded(unsafe {
-            (self.winhttp.query_headers)(
-                self.request.raw,
-                WINHTTP_QUERY_STATUS_CODE_AS_NUMBER,
-                ptr::null(),
-                &mut status,
-                &mut status_size,
-                ptr::null_mut(),
-            )
-        })?;
-
-        Ok(status)
-    }
-
-    fn read(&self) -> Result<Vec<u8>> {
-        const LONGEST_PART: u32 = 64 * 1024;
-        let mut available = 0;
-        succeeded(unsafe {
-            (self.winhttp.query_data_available)(self.request.raw, &mut available)
-        })?;
-
-        let wanted = available.min(LONGEST_PART);
-        let mut part = vec![0; wanted as usize];
-        if wanted == 0 {
-            return Ok(part);
-        }
-
-        let mut count = 0;
-        succeeded(unsafe {
-            (self.winhttp.read_data)(self.request.raw, part.as_mut_ptr(), wanted, &mut count)
-        })?;
-        part.truncate(count as usize);
-
-        Ok(part)
     }
 }
 
-const ERROR_WINHTTP_TIMEOUT: i32 = 12002;
-const ERROR_WINHTTP_NAME_NOT_RESOLVED: i32 = 12007;
-const ERROR_WINHTTP_CANNOT_CONNECT: i32 = 12029;
-const ERROR_WINHTTP_CONNECTION_ERROR: i32 = 12030;
-const ERROR_WINHTTP_SECURE_FAILURE: i32 = 12175;
-
-fn succeeded(result: i32) -> Result<()> {
-    if result == 0 {
-        return Err(last_network_failure());
-    }
-
-    Ok(())
+fn timed_out() -> Error {
+    network_failure(&io::Error::from_raw_os_error(http::ERROR_TIMEOUT))
 }
 
-fn last_network_failure() -> Error {
-    network_failure(io::Error::last_os_error().raw_os_error().unwrap_or(0))
-}
-
-fn network_failure(code: i32) -> Error {
+fn network_failure(error: &io::Error) -> Error {
+    let Some(code) = error.raw_os_error() else {
+        return Error::new(
+            ErrorKind::Io,
+            "Windows의 통신 기능(winhttp.dll)을 쓸 수 없습니다.",
+        );
+    };
     let reason = match code {
-        ERROR_WINHTTP_TIMEOUT => "서버가 제때 답하지 않았습니다",
-        ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT => {
+        http::ERROR_TIMEOUT => "서버가 제때 답하지 않았습니다",
+        http::ERROR_NAME_NOT_RESOLVED | http::ERROR_CANNOT_CONNECT => {
             "서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요"
         }
-        ERROR_WINHTTP_CONNECTION_ERROR => "서버와의 연결이 끊겼습니다",
-        ERROR_WINHTTP_SECURE_FAILURE => "서버의 보안 인증서를 확인하지 못해 멈췄습니다",
+        http::ERROR_CONNECTION_ERROR => "서버와의 연결이 끊겼습니다",
+        http::ERROR_SECURE_FAILURE => "서버의 보안 인증서를 확인하지 못해 멈췄습니다",
         _ => "서버와 통신하지 못했습니다",
     };
 
     Error::new(ErrorKind::Io, format!("{reason} (오류 {code})."))
-}
-
-struct Address<'a> {
-    secure: bool,
-    host: &'a str,
-    port: u16,
-    path: &'a str,
-}
-
-impl<'a> Address<'a> {
-    fn parse(url: &'a str) -> Option<Self> {
-        let (secure, rest) = match url.strip_prefix("https://") {
-            Some(rest) => (true, rest),
-            None => (false, url.strip_prefix("http://")?),
-        };
-        let path_start = rest.find('/')?;
-        let (authority, path) = rest.split_at(path_start);
-        let (host, port) = match authority.split_once(':') {
-            Some((host, port)) => (host, port.parse().ok()?),
-            None => (authority, if secure { 443 } else { 80 }),
-        };
-        let host_is_plain = !host.is_empty()
-            && host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-');
-        let path_is_plain = path.bytes().all(|byte| byte.is_ascii_graphic());
-
-        (host_is_plain && path_is_plain).then_some(Self {
-            secure,
-            host,
-            port,
-            path,
-        })
-    }
 }
 
 const DEEPEST_JSON: usize = 64;
@@ -1276,14 +993,15 @@ impl JsonReader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::codec::sha256::sha256;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
     use std::process::Child;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::*;
+    use crate::codec::sha256::sha256;
 
     const STOP_STAGE: &str = "SM_UPDATE_TEST_STOP";
     const SERVER_URL: &str = "SM_UPDATE_TEST_SERVER";

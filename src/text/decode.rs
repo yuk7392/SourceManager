@@ -1,3 +1,5 @@
+use crate::win::{self, CODE_PAGE_KOREAN};
+
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const UTF16_LE_BOM: &[u8] = b"\xFF\xFE";
 const UTF16_BE_BOM: &[u8] = b"\xFE\xFF";
@@ -23,7 +25,7 @@ pub fn detect(data: &[u8]) -> Encoding {
         Encoding::Utf8Bom
     } else if std::str::from_utf8(data).is_ok() {
         Encoding::Utf8
-    } else if cp949::is_valid(data) {
+    } else if win::is_valid_in_code_page(CODE_PAGE_KOREAN, data) {
         Encoding::Cp949
     } else {
         Encoding::Binary
@@ -42,7 +44,10 @@ pub fn decode(data: &[u8], encoding: Encoding) -> String {
             data.strip_prefix(UTF16_BE_BOM).unwrap_or(data),
             u16::from_be_bytes,
         ),
-        Encoding::Cp949 => cp949::decode(data).unwrap_or_else(|| lossy_utf8(data)),
+        Encoding::Cp949 => match win::decode_code_page(CODE_PAGE_KOREAN, data) {
+            Some(units) => String::from_utf16_lossy(&units),
+            None => lossy_utf8(data),
+        },
     }
 }
 
@@ -62,69 +67,6 @@ fn decode_utf16(data: &[u8], unit_from: fn([u8; 2]) -> u16) -> String {
     }
 
     text
-}
-
-mod cp949 {
-    use std::ptr;
-
-    const CODE_PAGE: u32 = 949;
-    const FAIL_ON_INVALID: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MultiByteToWideChar(
-            code_page: u32,
-            flags: u32,
-            input: *const u8,
-            input_length: i32,
-            output: *mut u16,
-            output_capacity: i32,
-        ) -> i32;
-    }
-
-    pub fn is_valid(data: &[u8]) -> bool {
-        data.is_empty() || wide_length(data, FAIL_ON_INVALID).is_some()
-    }
-
-    pub fn decode(data: &[u8]) -> Option<String> {
-        if data.is_empty() {
-            return Some(String::new());
-        }
-
-        let length = wide_length(data, 0)?;
-        let mut wide = vec![0_u16; usize::try_from(length).ok()?];
-        let written = convert(data, 0, &mut wide)?;
-
-        Some(String::from_utf16_lossy(
-            &wide[..usize::try_from(written).ok()?],
-        ))
-    }
-
-    fn wide_length(data: &[u8], flags: u32) -> Option<i32> {
-        convert(data, flags, &mut [])
-    }
-
-    fn convert(data: &[u8], flags: u32, output: &mut [u16]) -> Option<i32> {
-        let input_length = i32::try_from(data.len()).ok()?;
-        let output_capacity = i32::try_from(output.len()).ok()?;
-        let output_start = if output.is_empty() {
-            ptr::null_mut()
-        } else {
-            output.as_mut_ptr()
-        };
-        let written = unsafe {
-            MultiByteToWideChar(
-                CODE_PAGE,
-                flags,
-                data.as_ptr(),
-                input_length,
-                output_start,
-                output_capacity,
-            )
-        };
-
-        (written > 0).then_some(written)
-    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::wpath;
 
+pub mod http;
+
 type Handle = *mut c_void;
 
 pub const ATTRIBUTE_READONLY: u32 = 0x1;
@@ -27,6 +29,7 @@ pub const SHARE_ALL: u32 = SHARE_READ | SHARE_WRITE | SHARE_DELETE;
 pub const FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 pub const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 pub const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+pub const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
 pub const ERROR_FILE_NOT_FOUND: i32 = 2;
 pub const ERROR_PATH_NOT_FOUND: i32 = 3;
@@ -57,9 +60,9 @@ const ERROR_IO_DEVICE: i32 = 1117;
 const ACCESS_LIST_DIRECTORY: u32 = 0x1;
 const ACCESS_READ_ATTRIBUTES: u32 = 0x80;
 const ACCESS_WRITE_ATTRIBUTES: u32 = 0x100;
-const ACCESS_DELETE: u32 = 0x1_0000;
+pub const ACCESS_DELETE: u32 = 0x1_0000;
 const ACCESS_SYNCHRONIZE: u32 = 0x10_0000;
-const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 
 const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
@@ -175,6 +178,17 @@ unsafe extern "system" {
         written: *mut u32,
         reserved: *mut c_void,
     ) -> i32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        input: *const u8,
+        input_length: i32,
+        output: *mut u16,
+        output_capacity: i32,
+    ) -> i32;
+    fn SetErrorMode(mode: u32) -> u32;
+    fn LoadLibraryExW(name: *const u16, reserved: *mut c_void, flags: u32) -> Handle;
+    fn GetProcAddress(library: Handle, name: *const u8) -> *const c_void;
     fn GetCurrentProcess() -> Handle;
     fn TerminateProcess(process: Handle, code: u32) -> i32;
     fn K32GetProcessMemoryInfo(
@@ -377,6 +391,18 @@ pub fn show_path(path: &Path) -> String {
     match text.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+    }
+}
+
+pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let drive_path = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
+
+    match drive_path {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
     }
 }
 
@@ -851,6 +877,57 @@ pub fn upcase(unit: u16) -> u16 {
     }
 
     unsafe { RtlUpcaseUnicodeChar(unit) }
+}
+
+pub const CODE_PAGE_KOREAN: u32 = 949;
+
+pub fn is_valid_in_code_page(code_page: u32, data: &[u8]) -> bool {
+    const FAIL_ON_INVALID: u32 = 0x8;
+    data.is_empty() || convert_to_wide(code_page, FAIL_ON_INVALID, data, &mut []).is_some()
+}
+
+pub fn decode_code_page(code_page: u32, data: &[u8]) -> Option<Vec<u16>> {
+    if data.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let length = convert_to_wide(code_page, 0, data, &mut [])?;
+    let mut units = vec![0; length];
+    let written = convert_to_wide(code_page, 0, data, &mut units)?;
+    units.truncate(written);
+    Some(units)
+}
+
+fn convert_to_wide(code_page: u32, flags: u32, data: &[u8], output: &mut [u16]) -> Option<usize> {
+    let input_length = i32::try_from(data.len()).ok()?;
+    let output_capacity = i32::try_from(output.len()).ok()?;
+    let output_start = if output.is_empty() {
+        ptr::null_mut()
+    } else {
+        output.as_mut_ptr()
+    };
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            flags,
+            data.as_ptr(),
+            input_length,
+            output_start,
+            output_capacity,
+        )
+    };
+
+    usize::try_from(written).ok().filter(|&length| length > 0)
+}
+
+pub fn without_error_windows<T>(action: impl FnOnce() -> T) -> T {
+    const FAIL_CRITICAL_ERRORS: u32 = 0x1;
+    const NO_CRASH_WINDOW: u32 = 0x2;
+    let before = unsafe { SetErrorMode(FAIL_CRITICAL_ERRORS | NO_CRASH_WINDOW) };
+    let result = action();
+    unsafe { SetErrorMode(before) };
+
+    result
 }
 
 pub fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
