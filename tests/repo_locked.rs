@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use repo_support::*;
 use sourcemanager::Result;
-use sourcemanager::repo::{Plan, Repo, steps_to};
+use sourcemanager::repo::{Plan, Repo, Resolution, steps_to};
 use sourcemanager::store::Id;
 use sourcemanager::wpath::WPath;
 
@@ -340,4 +340,40 @@ fn odd_names_go_through_every_command() {
     let new = fs::canonicalize(new).unwrap();
     assert_same_files(&snapshot(&new), &full.files, "clone");
     place.assert_sound();
+}
+
+#[test]
+fn a_locked_file_with_conflict_marks_is_not_resolved() {
+    let place = Place::new("locked-marks");
+    place.write("a", "1\n2\n3\n");
+    place.write("b", "1\n");
+    place.commit("base");
+    place.repo().switch_to_new("b").unwrap();
+    place.write("a", "1\nb\n3\n");
+    place.write("b", "b\n");
+    place.commit("b");
+    place.repo().switch("main", false).unwrap();
+    place.write("a", "1\nmain\n3\n");
+    place.write("b", "main\n");
+    place.commit("main");
+    place.repo().merge("b", None).unwrap();
+    place.delete("b");
+
+    let state = place.state();
+    let lock = open_sharing(&place, "a", 0);
+    let everything = [wpath("")];
+    let refused = place
+        .repo()
+        .resolve(&everything, Resolution::AsIs)
+        .unwrap_err()
+        .message;
+    assert!(refused.contains("\n  a: "), "{refused}");
+    assert!(!refused.contains("\n  b"), "{refused}");
+    assert_eq!(place.state(), state);
+    drop(lock);
+    let refused = place.repo().resolve(&everything, Resolution::AsIs);
+    assert!(refused.unwrap_err().message.contains("충돌 표시"));
+    place.write("a", "1\nboth\n3\n");
+    let outcome = place.repo().resolve(&everything, Resolution::AsIs).unwrap();
+    assert!(outcome.unresolved.is_empty());
 }

@@ -160,6 +160,27 @@ pub fn read_stable(
     }))
 }
 
+pub fn read_whole(
+    folder: &Folder,
+    path: &WPath,
+) -> std::result::Result<Option<Vec<u8>>, Unreadable> {
+    let read = win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
+        let Some(mut file) = open_shared(&folder.path(path))? else {
+            return Ok(None);
+        };
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)?;
+        Ok(Some(content))
+    });
+    match read {
+        Err(error) if is_gone(&error) => Ok(None),
+        read => read.map_err(|error| Unreadable {
+            path: path.clone(),
+            reason: crate::error::describe_io(&error),
+        }),
+    }
+}
+
 pub fn is_held_by_others(error: &io::Error) -> bool {
     error
         .raw_os_error()

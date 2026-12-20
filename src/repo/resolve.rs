@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use super::Repo;
 use super::restore::summarize;
 use super::selection::Selection;
-use super::transaction::Plan;
+use super::transaction::{Plan, refuse_unreadable};
 use crate::store::{FileValue, Ref};
 use crate::text::decode::{Encoding, detect};
 use crate::text::merge::conflict_marker_lines;
-use crate::work::{Folder, Step, WorkFile};
+use crate::work::{Folder, Step, WorkFile, read_whole};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -132,9 +132,15 @@ fn step_to(path: &WPath, before: Option<WorkFile>, wanted: Option<Ref>) -> Optio
 
 fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
     let mut list = String::new();
+    let mut unreadable = Vec::new();
     for path in paths {
-        let Ok(content) = std::fs::read(folder.path(path)) else {
-            continue;
+        let content = match read_whole(folder, path) {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(closed) => {
+                unreadable.push(closed);
+                continue;
+            }
         };
         if detect(&content) == Encoding::Binary {
             continue;
@@ -153,6 +159,7 @@ fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
         }
     }
 
+    refuse_unreadable(folder, &unreadable)?;
     if list.is_empty() {
         return Ok(());
     }

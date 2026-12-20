@@ -118,16 +118,13 @@ impl Repo {
             )));
         }
 
-        let was_present = target.exists();
-        if was_present {
-            let mut items =
-                std::fs::read_dir(&target).map_err(|error| Error::at_path(&target, &error))?;
-            if items.next().is_some() {
-                return Err(Error::stopped(format!(
-                    "새 폴더는 없거나 비어 있어야 합니다: {}",
-                    win::show_path(&target)
-                )));
-            }
+        let items = items_in(&target)?;
+        let was_present = items.is_some();
+        if items.is_some_and(|mut items| items.next().is_some()) {
+            return Err(Error::stopped(format!(
+                "새 폴더는 없거나 비어 있어야 합니다: {}",
+                win::show_path(&target)
+            )));
         }
 
         std::fs::create_dir_all(&target).map_err(|error| Error::at_path(&target, &error))?;
@@ -140,14 +137,18 @@ impl Repo {
     }
 }
 
+fn items_in(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        items => items.map(Some).map_err(|error| Error::at_path(dir, &error)),
+    }
+}
+
 fn refuse_other_files(place: &Path) -> Result<()> {
-    let at = |error| Error::at_path(place, &error);
-    let items = match std::fs::read_dir(place) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        items => items.map_err(at)?,
-    };
-    for item in items {
-        let name = item.map_err(at)?.file_name();
+    for item in items_in(place)?.into_iter().flatten() {
+        let name = item
+            .map_err(|error| Error::at_path(place, &error))?
+            .file_name();
         if !name.eq_ignore_ascii_case(STORE_DIR) {
             return Err(Error::stopped(format!(
                 "사본을 넣을 폴더에 다른 파일이나 폴더가 있어서 백업하지 않았습니다: {}\n  {}\n\
