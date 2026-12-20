@@ -11,10 +11,11 @@ mod words;
 
 use std::ffi::OsString;
 
+use sourcemanager::wpath::quote_for_shell;
 use sourcemanager::{Error, ErrorKind, Result, update};
 
 use arguments::{Arguments, HELP_NAMES, JSON};
-use command::{Command, Ending};
+use command::{Command, Ending, misused};
 use screen::Screen;
 
 const FAILED: i32 = 1;
@@ -72,6 +73,22 @@ fn without_command(typed: &[OsString], screen: &mut Screen) -> Result<Ending> {
     if HELP_NAMES.contains(&name.as_ref()) {
         commands::help::introduce(screen);
         return Ok(Ending::Finished);
+    }
+
+    let has_option = |command: &&Command| {
+        let mut options = command.options.iter();
+        options.any(|option| option.name == name)
+    };
+    let command = typed.iter().find_map(|word| commands::find(word));
+    if let Some(command) = command.filter(has_option) {
+        let others = typed.iter().filter(|word| *word != command.name);
+        let others = others.map(|word| quote_for_shell(word.to_string_lossy().into_owned()));
+        let others: Vec<String> = others.collect();
+        return Err(misused(format!(
+            "명령을 옵션보다 앞에 적으세요: sm {} {}",
+            command.name,
+            others.join(" ")
+        )));
     }
 
     Err(commands::unknown(&name))

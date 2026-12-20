@@ -282,3 +282,20 @@ fn before_the_first_commit_the_way_to_it_is_told() {
         );
     }
 }
+
+#[test]
+fn an_option_before_the_command_is_answered() {
+    let project = Project::with_commit("cli-option-first");
+    let said = project.run(&["--json", "status"]);
+    assert_eq!(said.code, 2, "{said:?}");
+    has(&said.out, &["{\"error\":", "sm status --json"]);
+    has(
+        &project.misused(&["-m", "두 낱말", "commit", "a.txt"]),
+        &["명령을 옵션보다 앞에 적으세요: sm commit -m \"두 낱말\" a.txt"],
+    );
+    has(&project.misused(&["-v", "status"]), &["sm --version"]);
+    has(
+        &project.misused(&["-x", "status"]),
+        &["그런 명령이 없습니다: -x"],
+    );
+}
