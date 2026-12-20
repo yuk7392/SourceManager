@@ -4,6 +4,7 @@ use std::fs;
 
 use repo_support::*;
 use sourcemanager::repo::Repo;
+use sourcemanager::wpath::WPath;
 
 fn rename(place: &Place, from: &str, to: &str) {
     let between = place.path("between");
@@ -140,6 +141,10 @@ fn a_folder_of_ignored_files_gets_its_name_back() {
         let repo = place.repo();
         let before = place.picture();
         command(&repo);
+        let op = repo.read().unwrap().op;
+        let names: Vec<&WPath> = op.folder_names().collect();
+        assert_eq!(names, [&wpath("SUB"), &wpath("SUB/Deep")], "{name}");
+        assert_eq!(op.file_changes().count(), 1, "{name}");
         let after = place.picture();
         assert!(after.files.contains_key(&wpath("sub/deep/k.log")), "{name}");
         for round in 0..3 {
