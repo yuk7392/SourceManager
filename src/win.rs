@@ -126,21 +126,6 @@ struct SystemTimeOfDay {
     sleep_time_bias: u64,
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct ProcessMemoryCounters {
-    size: u32,
-    page_faults: u32,
-    peak_working_set: usize,
-    working_set: usize,
-    quota_peak_paged: usize,
-    quota_paged: usize,
-    quota_peak_non_paged: usize,
-    quota_non_paged: usize,
-    pagefile: usize,
-    peak_pagefile: usize,
-}
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFileInformationByHandle(file: Handle, info: *mut ByHandleFileInformation) -> i32;
@@ -202,11 +187,6 @@ unsafe extern "system" {
     fn GetProcAddress(library: Handle, name: *const u8) -> *const c_void;
     fn GetCurrentProcess() -> Handle;
     fn TerminateProcess(process: Handle, code: u32) -> i32;
-    fn K32GetProcessMemoryInfo(
-        process: Handle,
-        counters: *mut ProcessMemoryCounters,
-        size: u32,
-    ) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -1059,16 +1039,6 @@ pub fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
     }
 }
 
-pub fn peak_memory() -> io::Result<u64> {
-    let size = size_of::<ProcessMemoryCounters>() as u32;
-    let mut counters = ProcessMemoryCounters {
-        size,
-        ..ProcessMemoryCounters::default()
-    };
-    checked(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) })?;
-    Ok(counters.peak_pagefile.max(counters.peak_working_set) as u64)
-}
-
 pub fn terminate_self(code: u32) -> ! {
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
     std::process::abort()
@@ -1426,6 +1396,5 @@ mod tests {
         let mut random = [0u8; 16];
         fill_random(&mut random).unwrap();
         assert_ne!(random, [0; 16]);
-        assert!(peak_memory().unwrap() > 100_000);
     }
 }
