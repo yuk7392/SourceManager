@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::branch::say_where_shelved;
 use super::selection::Selection;
 use super::transaction::{Plan, Transaction};
-use super::{Change, LARGE_FILE, Repo, branch_mut, dirs_above, theirs_tree, timestamp};
+use super::{Change, LARGE_FILE, MEGABYTE, Repo, branch_mut, dirs_above, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
 use crate::work::{Entry, Listing, Opened, read_stable, write_tree};
 use crate::wpath::{WPath, quote_for_shell};
@@ -186,7 +186,7 @@ pub fn refuse_large_files(
     let list: String = large
         .iter()
         .map(|(path, size)| {
-            let megabytes = with_commas(size / (1024 * 1024));
+            let megabytes = with_commas(size / MEGABYTE);
             let path = transaction.folder().show(path);
             format!("\n  {path}   {megabytes}MB")
         })
@@ -196,10 +196,11 @@ pub fn refuse_large_files(
         .map(|(path, _)| format!(" {}", as_pattern(path)))
         .collect();
     Err(Error::stopped(format!(
-        "100MB 이상인 새 파일이 있어 멈췄습니다. {what_happened}.{list}\n\
+        "{}MB 이상인 새 파일이 있어 멈췄습니다. {what_happened}.{list}\n\
          제외하려면:        sm ignore{patterns}\n\
          그대로 저장하려면: {retry}\n\
-         한 번 저장하면 취소해도 .sm 폴더의 용량은 줄지 않습니다."
+         한 번 저장하면 취소해도 .sm 폴더의 용량은 줄지 않습니다.",
+        LARGE_FILE / MEGABYTE
     )))
 }
 

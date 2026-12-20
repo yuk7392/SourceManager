@@ -45,7 +45,8 @@ use crate::work::Surveying;
 use crate::wpath::WPath;
 use crate::{Error, Result, win, work};
 
-pub const LARGE_FILE: u64 = 100 * 1024 * 1024;
+pub const MEGABYTE: u64 = 1024 * 1024;
+pub const LARGE_FILE: u64 = 100 * MEGABYTE;
 pub const FIRST_BRANCH: &str = "main";
 
 const STORE_DIR: &str = ".sm";

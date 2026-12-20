@@ -3,7 +3,9 @@ use std::borrow::Cow;
 use super::names::find_commit;
 use super::selection::Selection;
 use super::transaction::save_news;
-use super::{Change, ChangeKind, LogEntry, Repo, head_commit, history, theirs_tree, tree_of};
+use super::{
+    Change, ChangeKind, LogEntry, MEGABYTE, Repo, head_commit, history, theirs_tree, tree_of,
+};
 use crate::store::{Commit, Id, Ref, Store, compute_ref, parallel_map};
 use crate::text::decode::{Encoding, decode, detect};
 use crate::text::diff::{self, LineKind};
@@ -11,7 +13,7 @@ use crate::work::{Folder, Survey, Unreadable, diff_trees, find_matching};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
-pub const LARGEST_TEXT: u64 = 16 * 1024 * 1024;
+pub const LARGEST_TEXT: u64 = 16 * MEGABYTE;
 
 const FILES_AT_ONCE: usize = 64;
 

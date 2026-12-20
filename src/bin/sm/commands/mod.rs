@@ -97,3 +97,26 @@ pub fn unknown(typed: &str) -> Error {
         "그런 명령이 없습니다: {typed}{hint}\n명령 목록을 보려면: sm help"
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use sourcemanager::repo::{LARGE_FILE, MEGABYTE};
+
+    use super::*;
+
+    #[test]
+    fn help_names_the_size_that_stops_a_command() {
+        let limit = format!("{}MB", LARGE_FILE / MEGABYTE);
+        for command in [&commit::COMMAND, &switch::COMMAND] {
+            let summaries = command.options.iter().map(|option| option.summary);
+            let texts: Vec<&str> = summaries.chain([command.notes]).collect();
+            let sizes = texts.iter().filter(|text| text.contains("MB"));
+            assert!(sizes.clone().count() == 2, "{}", command.name);
+            assert!(
+                sizes.clone().all(|text| text.contains(&limit)),
+                "{}",
+                command.name
+            );
+        }
+    }
+}

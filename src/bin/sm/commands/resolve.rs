@@ -3,6 +3,7 @@ use sourcemanager::repo::Resolution;
 
 use crate::arguments::{Arguments, Opt};
 use crate::command::{Command, Ending, Group, Takes, misused, open_repo};
+use crate::conflicts;
 use crate::screen::Screen;
 use crate::words;
 
@@ -52,9 +53,9 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     words::list_paths(screen, &repo, outcome.resolved.iter(), words::FEW);
     screen.blank();
     if outcome.unresolved.is_empty() {
-        screen.line("모두 해결했습니다. 이제 저장하면 병합이 끝납니다.");
+        screen.line(conflicts::ALL_RESOLVED);
         screen.hints(&[
-            ("병합을 끝내려면", "sm commit -m \"설명\""),
+            conflicts::HOW_TO_FINISH,
             ("방금 한 표시를 취소하려면", "sm undo"),
         ]);
     } else {

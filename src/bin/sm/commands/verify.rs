@@ -64,9 +64,10 @@ fn show(screen: &mut Screen, repo: &Repo, report: &VerifyReport) {
     if report.is_sound {
         if report.check.has_only_traces() {
             screen.blank();
-            screen.line(
-                "손상되었던 흔적이 있지만 잃은 내용은 없습니다. 이 드라이브가 고장 나기 시작했을 수 있습니다.",
-            );
+            screen.line(format!(
+                "{} 이 드라이브가 고장 나기 시작했을 수 있습니다.",
+                words::ONLY_TRACES
+            ));
             screen.hints(&[("다른 드라이브에 백업해 두려면", "sm backup <폴더>")]);
         }
 

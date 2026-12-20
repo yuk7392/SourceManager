@@ -126,6 +126,8 @@ pub fn say_links(screen: &mut Screen, repo: &Repo, links: &[WPath]) {
     list_paths(screen, repo, links.iter(), FEW);
 }
 
+pub const ONLY_TRACES: &str = "손상되었던 흔적이 있지만 잃은 내용은 없습니다.";
+
 pub fn say_way_without_copy(screen: &mut Screen) {
     screen.line(
         "사본이 없으면 지금 폴더의 파일을 다른 곳에 복사해 두고, \

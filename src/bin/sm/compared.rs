@@ -1,4 +1,6 @@
-use sourcemanager::repo::{Body, ChangeKind, ComparedFile, DiffHunk, DiffLine, Repo, Side};
+use sourcemanager::repo::{
+    Body, ChangeKind, ComparedFile, DiffHunk, DiffLine, LARGEST_TEXT, MEGABYTE, Repo, Side,
+};
 use sourcemanager::text::decode::Encoding;
 use sourcemanager::text::diff::LineKind;
 use sourcemanager::text::json::Json;
@@ -48,11 +50,11 @@ pub fn show(screen: &mut Screen, repo: &Repo, file: &ComparedFile) {
             say_sizes(screen, "이진 파일이 다릅니다", file)
         }
         Body::Binary => say_sizes(screen, "이진 파일입니다", file),
-        Body::TooLarge => say_sizes(
-            screen,
-            "16MB보다 큰 파일이라 줄 단위로 비교하지 않았습니다",
-            file,
-        ),
+        Body::TooLarge => {
+            let limit = LARGEST_TEXT / MEGABYTE;
+            let what = format!("{limit}MB보다 큰 파일이라 줄 단위로 비교하지 않았습니다");
+            say_sizes(screen, &what, file);
+        }
         Body::Unreadable(reason) => {
             let reason = screen.paint(Style::Bad, &format!("읽을 수 없습니다: {reason}"));
             screen.line(format!("  {reason}"));

@@ -57,7 +57,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     });
     screen.line("사본 전체를 검사했고, 온전합니다.");
     if outcome.check.has_only_traces() {
-        screen.line("손상되었던 흔적이 있지만 잃은 내용은 없습니다.");
+        screen.line(words::ONLY_TRACES);
     }
 
     if outcome.unsaved_changes > 0 {

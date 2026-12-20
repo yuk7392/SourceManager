@@ -7,6 +7,9 @@ fn is_open(conflict: &&ConflictStatus) -> bool {
     !conflict.is_resolved
 }
 
+pub const ALL_RESOLVED: &str = "모두 해결했습니다. 이제 저장하면 병합이 끝납니다.";
+pub const HOW_TO_FINISH: (&str, &str) = ("병합을 끝내려면", "sm commit -m \"설명\"");
+
 pub fn list(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
     let open = merge.conflicts.iter().filter(is_open).count();
     screen.line(format!(
@@ -54,8 +57,8 @@ pub fn guide(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
     let unmarked = open.find(|conflict| !conflict.has_marks);
     if marked.is_none() && unmarked.is_none() {
         screen.blank();
-        screen.line("모두 해결했습니다. 이제 저장하면 병합이 끝납니다.");
-        screen.hints(&[("병합을 끝내려면", "sm commit -m \"설명\"")]);
+        screen.line(ALL_RESOLVED);
+        screen.hints(&[HOW_TO_FINISH]);
     } else {
         explain_steps(screen, repo, &merge.branch, marked, unmarked);
     }
