@@ -53,6 +53,13 @@ fn walk(mut parts: Parts, path: &Path) -> Option<Parts> {
 }
 
 pub fn inside(roots: &[&Path], start: &Path, typed: &Path) -> Result<WPath> {
+    if typed.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            "빈 경로는 쓸 수 없습니다. 지금 폴더 전체를 뜻하면 . 을 적으세요.",
+        ));
+    }
+
     let nowhere = Parts {
         volume: Vec::new(),
         names: Vec::new(),
@@ -117,6 +124,7 @@ mod tests {
         assert_eq!(resolve(start, r"..\..\other"), None);
         assert_eq!(resolve(start, r"C:\Work\Project"), None);
         assert_eq!(resolve(start, "a:b"), None);
+        assert_eq!(resolve(start, ""), None);
         assert_eq!(resolve(start, r"..\..\..\..\.."), None);
     }
 }

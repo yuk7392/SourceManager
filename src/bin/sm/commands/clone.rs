@@ -27,6 +27,12 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let [copy, target] = paths.as_slice() else {
         return Err(misused("백업 사본과 새 폴더를 차례로 적으세요."));
     };
+    if copy.as_os_str().is_empty() || target.as_os_str().is_empty() {
+        return Err(misused(
+            "비어 있는 경로입니다. 백업 사본과 새 폴더를 차례로 적으세요.",
+        ));
+    }
+
     let outcome = Repo::clone(copy, target, &mut |step, done, total| {
         show_step(screen, step, done, total);
     })?;

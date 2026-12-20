@@ -35,6 +35,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let paths = arguments.word_paths();
     let folder = paths
         .first()
+        .filter(|folder| !folder.as_os_str().is_empty())
         .ok_or_else(|| misused("백업할 곳을 적으세요. 예: sm backup E:\\backup"))?;
     let outcome = open_repo()?.backup(folder, &mut |step, done, total| {
         show_step(screen, step, done, total);
