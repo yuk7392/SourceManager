@@ -76,7 +76,7 @@ pub enum Outcome {
 }
 
 pub fn check() -> Result<Check> {
-    let setup = Setup::shipped();
+    let setup = Setup::in_use();
     let release = fetch_latest(&setup)?;
 
     Ok(setup.compare(release.as_ref()))
@@ -86,7 +86,7 @@ pub fn update(progress: &mut dyn FnMut(u64, u64)) -> Result<Outcome> {
     let program = std::env::current_exe()
         .map_err(|error| failed_io("실행 중인 프로그램의 위치를 알 수 없습니다", &error))?;
 
-    update_program(&Setup::shipped(), &program, progress)
+    update_program(&Setup::in_use(), &program, progress)
 }
 
 struct Limits {
@@ -106,6 +106,23 @@ struct Setup {
 }
 
 impl Setup {
+    #[cfg(not(feature = "failpoints"))]
+    fn in_use() -> Self {
+        Self::shipped()
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn in_use() -> Self {
+        match std::env::var("SM_UPDATE_ADDRESS") {
+            Ok(address) => Self {
+                latest_release: address,
+                plain_http: true,
+                ..Self::shipped()
+            },
+            Err(_) => Self::shipped(),
+        }
+    }
+
     fn shipped() -> Self {
         Self {
             latest_release: LATEST_RELEASE.to_string(),
