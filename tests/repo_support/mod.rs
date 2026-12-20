@@ -6,6 +6,7 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sourcemanager::Result;
 use sourcemanager::repo::{Change, ChangeKind, CommitOptions, Repo};
@@ -19,9 +20,10 @@ pub struct Place {
 
 impl Place {
     pub fn empty(name: &str) -> Self {
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{name}-{}-{count}", std::process::id());
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir_all(dir.join("project")).unwrap();
         let dir = fs::canonicalize(dir).unwrap();
         Self {
@@ -81,6 +83,10 @@ impl Place {
 
     pub fn state(&self) -> State {
         self.repo().read().unwrap().state
+    }
+
+    pub fn head_op(&self) -> Id {
+        self.repo().read().unwrap().op_id
     }
 
     pub fn picture(&self) -> Picture {

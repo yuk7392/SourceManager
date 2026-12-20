@@ -1,0 +1,253 @@
+mod repo_support;
+
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use repo_support::*;
+use sourcemanager::repo::Repo;
+use sourcemanager::wpath::WPath;
+
+const SHARE_READ: u32 = 1;
+
+fn two_branches(name: &str) -> Place {
+    let place = Place::new(name);
+    for index in 0..30 {
+        place.write(&format!("dir/{index:02}"), format!("main {index}"));
+    }
+
+    place.write("only main", "1");
+    place.commit("main");
+    place.repo().switch_to_new("b").unwrap();
+    for index in 0..30 {
+        place.write(&format!("dir/{index:02}"), format!("b {index}"));
+    }
+
+    place.delete("only main");
+    place.commit("b");
+    place.repo().switch("main", false).unwrap();
+    place
+}
+
+fn open_sharing(place: &Place, name: &str, share: u32) -> File {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(place.path(name))
+        .unwrap()
+}
+
+#[test]
+fn locked_files_stop_a_command_before_anything_changes() {
+    let place = two_branches("locked");
+    let before = place.picture();
+    let locks = [
+        open_sharing(&place, "dir/03", SHARE_READ),
+        open_sharing(&place, "dir/17", SHARE_READ),
+        open_sharing(&place, "only main", SHARE_READ),
+    ];
+    let refused = place.repo().switch("b", false).unwrap_err().message;
+    for name in ["dir/03", "dir/17", "only main"] {
+        assert!(refused.contains(&format!("\n  {name}")), "{refused}");
+    }
+
+    assert_same(&place.picture(), &before, "refused");
+    assert!(place.repo().status().unwrap().interrupted.is_none());
+    drop(locks);
+    place.repo().switch("b", false).unwrap();
+    let after = place.picture();
+    let lock = open_sharing(&place, "dir/03", SHARE_READ);
+    let refused = place.repo().undo(false).unwrap_err().message;
+    assert!(refused.contains("dir/03"), "{refused}");
+    drop(lock);
+    assert_same(&place.picture(), &after, "refused undo");
+    place.repo().undo(false).unwrap();
+    assert_same(&place.picture(), &before, "undo");
+}
+
+#[test]
+fn unreadable_files_stop_a_commit_and_show_in_the_status() {
+    let place = Place::new("unreadable");
+    place.write("a", "1");
+    place.write("b", "1");
+    place.commit("1");
+    place.write("a", "2");
+    place.write("b", "2");
+    let lock = open_sharing(&place, "b", 0);
+    let status = place.repo().status().unwrap();
+    assert_eq!(status.unreadable.len(), 1);
+    assert_eq!(status.unreadable[0].path, wpath("b"));
+    assert_eq!(describe(&status.changes), ["*a"]);
+    let head = place.head_op();
+    let refused = place.try_commit("안 됨").unwrap_err().message;
+    assert!(refused.contains("\n  b: "), "{refused}");
+    assert_eq!(place.head_op(), head);
+    drop(lock);
+    assert_eq!(place.status(), ["*a", "*b"]);
+    place.commit("됨");
+}
+
+#[test]
+fn a_running_program_stops_a_switch() {
+    let place = Place::new("running");
+    let system = std::env::var("SystemRoot").unwrap();
+    place.write("a", "1");
+    let program = fs::read(format!(r"{system}\System32\ping.exe")).unwrap();
+    place.write("tool.exe", &program);
+    place.commit("1");
+    place.repo().switch_to_new("b").unwrap();
+    place.delete("tool.exe");
+    place.write("a", "2");
+    place.commit("2");
+    place.repo().switch("main", false).unwrap();
+    let before = place.picture();
+    let path = place.path("tool.exe");
+    let path = path
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let mut running = Command::new(path)
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let refused = place.repo().switch("b", false);
+    let picture = place.picture();
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(refused.unwrap_err().message.contains("tool.exe"));
+    assert_same(&picture, &before, "refused");
+    place.repo().switch("b", false).unwrap();
+    assert!(!place.exists("tool.exe"));
+}
+
+#[test]
+fn writes_during_a_command_are_never_lost() {
+    let place = two_branches("racing");
+    let is_over = AtomicBool::new(false);
+    let path = place.path("dir/11");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut last = None;
+            let mut count = 0;
+            while !is_over.load(Ordering::Relaxed) {
+                count += 1;
+                let text = format!("mine {count}");
+                if fs::write(&path, &text).is_ok() {
+                    last = Some(text);
+                }
+            }
+
+            last
+        });
+        let repo = place.repo();
+        let mut done = 0;
+        for round in 0..60 {
+            let name = if round % 2 == 0 { "b" } else { "main" };
+            done += repo.switch(name, false).is_ok() as usize;
+        }
+
+        is_over.store(true, Ordering::Relaxed);
+        let last = writer.join().unwrap().expect("some writes succeed");
+        let mut contents = Vec::new();
+        for _ in 0..=done {
+            if let Ok(text) = fs::read_to_string(&path) {
+                contents.push(text);
+            }
+
+            if repo.undo(true).is_err() {
+                break;
+            }
+        }
+
+        assert!(contents.contains(&last), "{done} {last}: {contents:?}");
+    });
+    place.assert_sound();
+}
+
+#[test]
+fn a_second_command_stops_at_once() {
+    let place = two_branches("second");
+    let transaction = place.repo().begin().unwrap();
+    let refused = place.try_commit("안 됨").unwrap_err().message;
+    assert!(refused.contains("실행 중"), "{refused}");
+    assert!(place.status().is_empty());
+    drop(transaction);
+    place.repo().switch("b", false).unwrap();
+}
+
+#[test]
+fn odd_names_go_through_every_command() {
+    let place = Place::new("odd");
+    let long = format!(
+        "깊이/{}/{}/끝.txt",
+        "가".repeat(120),
+        "나 ".repeat(90) + "x"
+    );
+    let names = [
+        "한글 이름.txt",
+        "끝에 점.",
+        "끝에 공백 ",
+        "폴더./안 .txt",
+        "폴더 /x",
+        "con",
+        "nul.txt",
+        "이모지 😀",
+        "é",
+        "e\u{301}",
+        &long,
+    ];
+    for name in names {
+        place.write(name, name);
+    }
+
+    let lone = WPath::from_bytes(sourcemanager::wpath::from_wide(&[
+        0x61, 0xD800, 0x62, 0xDC00,
+    ]))
+    .unwrap();
+    fs::write(lone.under(&place.root), "짝 없는 글자").unwrap();
+    assert_eq!(place.status().len(), names.len() + 1);
+    let empty = place.picture();
+    place.commit("이상한 이름");
+    assert!(place.status().is_empty());
+    let full = place.picture();
+    place.repo().switch_to_new("b").unwrap();
+    for item in fs::read_dir(&place.root).unwrap() {
+        let item = item.unwrap();
+        if item.file_name() == ".sm" {
+            continue;
+        }
+
+        if item.file_type().unwrap().is_dir() {
+            fs::remove_dir_all(item.path()).unwrap();
+        } else {
+            fs::remove_file(item.path()).unwrap();
+        }
+    }
+
+    place.write("남은 것", "1");
+    place.commit("비움");
+    let outcome = place.repo().switch("main", false).unwrap();
+    assert_eq!(outcome.files, names.len() + 2);
+    assert_same_files(&place.picture().files, &full.files, "switch");
+    place.repo().switch("b", false).unwrap();
+    assert_eq!(snapshot(&place.root).len(), 1);
+    place.repo().restore(&[wpath("")], Some("main")).unwrap();
+    assert_same_files(&place.picture().files, &full.files, "restore");
+    for _ in 0..6 {
+        place.repo().undo(false).unwrap();
+    }
+
+    assert_eq!(place.state(), empty.state);
+    let copy = place.beside("사본");
+    place.repo().redo(false).unwrap();
+    place.repo().backup(&copy, &mut |_, _, _| {}).unwrap();
+    let new = place.beside("새것");
+    Repo::clone(&copy.join("project"), &new, &mut |_, _, _| {}).unwrap();
+    let new = fs::canonicalize(new).unwrap();
+    assert_same_files(&snapshot(&new), &full.files, "clone");
+    place.assert_sound();
+}

@@ -94,35 +94,41 @@ fn merge_file(
     })
 }
 
-fn common_encoding(texts: &[Vec<u8>]) -> Option<Encoding> {
-    let mut common = Encoding::Utf8;
-    for text in texts.iter().filter(|text| !text.is_ascii()) {
-        let encoding = match detect(text) {
-            Encoding::Utf8 | Encoding::Utf8Bom => Encoding::Utf8Bom,
-            Encoding::Cp949 => Encoding::Cp949,
-            Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Binary => return None,
-        };
-        if common != Encoding::Utf8 && common != encoding {
-            return None;
-        }
-
-        common = encoding;
-    }
-
-    let has_binary = texts.iter().any(|text| detect(text) == Encoding::Binary);
-    (!has_binary).then_some(common)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Ascii,
+    Utf8,
+    Cp949,
+    Unknown,
 }
 
-fn merge_texts(texts: &[Vec<u8>; 3], labels: Labels) -> Option<(Vec<u8>, usize)> {
-    let encoding = common_encoding(texts)?;
+fn script_of(text: &[u8]) -> Option<Script> {
+    match detect(text) {
+        Encoding::Utf8 | Encoding::Utf8Bom if text.is_ascii() => Some(Script::Ascii),
+        Encoding::Utf8 | Encoding::Utf8Bom => Some(Script::Utf8),
+        Encoding::Cp949 => Some(Script::Cp949),
+        Encoding::Binary if !text.contains(&0) => Some(Script::Unknown),
+        Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Binary => None,
+    }
+}
+
+fn merge_texts([base, ours, theirs]: &[Vec<u8>; 3], labels: Labels) -> Option<(Vec<u8>, usize)> {
+    script_of(base)?;
+    let sides = [script_of(ours)?, script_of(theirs)?];
+    let is_any_unknown = sides.contains(&Script::Unknown);
+    let is_mixed = sides[0] != sides[1] && !sides.contains(&Script::Ascii);
+    if is_mixed && !is_any_unknown {
+        return None;
+    }
+
+    let is_utf8 = sides.contains(&Script::Utf8) || sides == [Script::Ascii; 2];
     let label = |name, plain| {
-        if encoding == Encoding::Cp949 && !str::is_ascii(name) {
-            plain
-        } else {
+        if is_utf8 || str::is_ascii(name) {
             name
+        } else {
+            plain
         }
     };
-    let [base, ours, theirs] = texts;
     let merged = merge_lines(
         base,
         ours,
@@ -130,9 +136,8 @@ fn merge_texts(texts: &[Vec<u8>; 3], labels: Labels) -> Option<(Vec<u8>, usize)>
         label(labels.ours, "ours"),
         label(labels.theirs, "theirs"),
     );
-    let result = common_encoding(std::slice::from_ref(&merged.content))?;
-    let is_readable = result == Encoding::Utf8 || encoding == Encoding::Utf8 || result == encoding;
-    is_readable.then_some((merged.content, merged.conflicts))
+    let is_garbled = !is_any_unknown && script_of(&merged.content) == Some(Script::Unknown);
+    (!is_garbled).then_some((merged.content, merged.conflicts))
 }
 
 #[derive(PartialEq, Eq)]

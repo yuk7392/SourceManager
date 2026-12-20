@@ -810,3 +810,38 @@ fn plain(path: &std::path::Path) -> String {
     let text = path.to_str().unwrap();
     text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
 }
+
+#[test]
+fn texts_in_different_encodings_are_not_joined() {
+    let body = "1\n2\n3\n4\n5\n6\n7\n8\n";
+    let with = |first: &[u8], last: &[u8]| [first, b"\n", body.as_bytes(), last, b"\n"].concat();
+    let korean: &[u8] = b"\xB0\xA1";
+    let unknown: &[u8] = b"\xFF\x20";
+    let cases: [(&[u8], &[u8], bool); 5] = [
+        (korean, "가".as_bytes(), false),
+        (korean, korean, true),
+        ("가".as_bytes(), "나".as_bytes(), true),
+        (unknown, korean, true),
+        (b"\x00", b"x", false),
+    ];
+    for (index, (ours, theirs, is_joined)) in cases.into_iter().enumerate() {
+        let place = Place::new("repo-encodings");
+        place.write("f", with(b"a", b"b"));
+        place.commit("base");
+        place.repo().switch_to_new("b").unwrap();
+        place.write("f", with(b"a", theirs));
+        place.commit("b");
+        place.repo().switch("main", false).unwrap();
+        place.write("f", with(ours, b"b"));
+        place.commit("main");
+        let outcome = place.repo().merge("b", None).unwrap();
+        let is_merged = matches!(outcome, MergeOutcome::Merged { .. });
+        assert_eq!(is_merged, is_joined, "{index}");
+        let last: &[u8] = if is_joined { theirs } else { b"b" };
+        assert_eq!(
+            fs::read(place.path("f")).unwrap(),
+            with(ours, last),
+            "{index}"
+        );
+    }
+}

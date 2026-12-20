@@ -14,7 +14,7 @@ use super::listing::WorkFile;
 use super::read::{
     Digested, HELD_BY_OTHERS, describe, digest_file, is_gone, is_held_by_others, stat_of,
 };
-use crate::store::failpoint::{hit, is_due};
+use crate::store::failpoint::hit;
 use crate::store::{FileValue, Store, compute_ref, parallel_map};
 use crate::win;
 use crate::wpath::WPath;
@@ -322,7 +322,7 @@ impl<'a> Held<'a> {
         let file = new
             .as_ref()
             .ok_or_else(|| Error::stopped(format!("놓을 파일이 없습니다: {}", item.step.path)))?;
-        if is_due(failpoint::PLACE_FAILS) {
+        if failpoint::place_fails() {
             return Err(Error::stopped("시험용 실패"));
         }
 

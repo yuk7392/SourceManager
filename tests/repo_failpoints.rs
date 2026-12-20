@@ -1,0 +1,382 @@
+#![cfg(feature = "failpoints")]
+
+mod repo_support;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use repo_support::*;
+use sourcemanager::Result;
+use sourcemanager::repo::{Repo, Resolution};
+use sourcemanager::store::Id;
+use sourcemanager::store::failpoint as store_points;
+use sourcemanager::work::failpoint as work_points;
+
+const COMMANDS: [&str; 9] = [
+    "commit", "switch", "restore", "merge", "forward", "resolve", "ignore", "undo", "redo",
+];
+
+fn set_up(place: &Place, command: &str) {
+    place.write(".gitignore", "*.log\n");
+    place.write("a.txt", "하나\n둘\n셋\n");
+    place.write("thing", "파일");
+    place.write("only/on/main", "1");
+    place.write("only/on/main too", "2");
+    place.write("same", "same");
+    place.commit("처음");
+    place.repo().switch_to_new("b").unwrap();
+    place.write("a.txt", "하나\n둘 b\n셋\n");
+    place.delete("thing");
+    place.write("thing/inside", "폴더");
+    fs::remove_dir_all(place.path("only")).unwrap();
+    place.write("only/b/1", "b1");
+    place.write("only/b/2", "b2");
+    place.commit("b");
+    place.repo().switch("main", false).unwrap();
+    place.write("only/kept.log", "ignored");
+    if matches!(command, "merge" | "resolve") {
+        place.write("a.txt", "하나\n둘 main\n셋\n");
+        place.commit("main");
+    }
+
+    if command == "resolve" {
+        place.repo().merge("b", None).unwrap();
+        place.write("a.txt", "반쯤 고친 내용");
+        return;
+    }
+
+    if !matches!(command, "merge" | "forward") {
+        place.write("a.txt", "저장하지 않은 변경");
+        set_attributes(&place.path("a.txt"), 3);
+        place.write("new/unsaved", "새 파일");
+        place.delete("only/on/main too");
+    }
+
+    if matches!(command, "undo" | "redo") {
+        place.repo().switch("b", false).unwrap();
+        place.write("only/b/mine", "옮긴 뒤에 만든 파일");
+    }
+
+    if command == "redo" {
+        place.repo().undo(false).unwrap();
+    }
+}
+
+fn run(repo: &Repo, command: &str) -> Result<()> {
+    match command {
+        "commit" => repo
+            .commit(&sourcemanager::repo::CommitOptions {
+                message: "저장".into(),
+                ..Default::default()
+            })
+            .map(drop),
+        "switch" => repo.switch("b", false).map(drop),
+        "restore" => repo.restore(&[wpath("")], Some("b")).map(drop),
+        "merge" | "forward" => repo.merge("b", None).map(drop),
+        "resolve" => repo.resolve(&[wpath("")], Resolution::Theirs).map(drop),
+        "ignore" => repo.ignore(&["*.tmp"]).map(drop),
+        "undo" => repo.undo(false).map(drop),
+        "redo" => repo.redo(false).map(drop),
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+#[ignore = "started by other tests"]
+fn command_child() {
+    let root = std::env::var_os("SM_TEST_ROOT").unwrap();
+    let command = std::env::var("SM_TEST_COMMAND").unwrap();
+    let repo = Repo::open(Path::new(&root)).unwrap();
+    if let Err(error) = run(&repo, &command) {
+        println!("refused: {error}");
+        std::process::exit(7);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Died,
+    Refused(String),
+    Finished,
+}
+
+fn run_child(place: &Place, command: &str, settings: &[(&str, &str)]) -> End {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "command_child", "--ignored", "--nocapture"])
+        .env("SM_TEST_ROOT", &place.root)
+        .env("SM_TEST_COMMAND", command)
+        .env_remove("SM_FAILPOINT")
+        .env_remove("SM_PLACE_FAILS")
+        .envs(settings.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    match output.status.code() {
+        Some(0) => End::Finished,
+        Some(7) => End::Refused(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Some(code) if code == store_points::EXIT_CODE as i32 => End::Died,
+        _ => panic!("{output:?}"),
+    }
+}
+
+fn points() -> Vec<String> {
+    let store = store_points::names().iter();
+    let work = work_points::names().iter();
+    let once = store.clone().chain(work.clone());
+    let later = work.flat_map(|name| [format!("{name}:2"), format!("{name}:4")]);
+    once.map(|name| name.to_string()).chain(later).collect()
+}
+
+fn assert_recovers(place: &Place, head: Id, before: &Picture, after: &Picture, when: &str) {
+    place.assert_sound();
+    let status = place.repo().status().unwrap();
+    if status.interrupted.is_some() {
+        let refused = place.try_commit("안 됨").unwrap_err().message;
+        assert!(refused.contains("sm undo"), "{when}: {refused}");
+        let outcome = place.repo().undo(false);
+        let outcome = outcome.unwrap_or_else(|error| panic!("{when}: {error}"));
+        assert!(outcome.was_interrupted, "{when}");
+        assert_same(&place.picture(), before, &format!("{when} undo"));
+        if when.starts_with("undo") {
+            place.repo().undo(false).unwrap();
+            assert_same(&place.picture(), after, &format!("{when} finished"));
+            place.repo().redo(false).unwrap();
+        } else {
+            place.repo().redo(false).unwrap();
+            assert_same(&place.picture(), after, &format!("{when} finished"));
+            place.repo().undo(false).unwrap();
+        }
+
+        assert_same(&place.picture(), before, &format!("{when} undo again"));
+    } else {
+        let now = place.picture();
+        if place.head_op() == head {
+            assert_same(&now, before, when);
+        } else {
+            assert_same(&now, after, when);
+        }
+    }
+
+    assert!(place.repo().status().unwrap().interrupted.is_none());
+    place.repo().create_branch("계속", None).unwrap();
+    place.assert_sound();
+}
+
+fn pictures_of(command: &str) -> Picture {
+    let place = Place::new(&format!("killed-model-{command}"));
+    set_up(&place, command);
+    run(&place.repo(), command).unwrap();
+    place.picture()
+}
+
+fn same_but_for_ids(place: &Place, command: &str, model: &Picture) -> Picture {
+    let copy = Place::empty(&format!("killed-copy-{command}"));
+    copy_dir(&place.root, &copy.root);
+    run(&copy.repo(), command).unwrap();
+    let after = copy.picture();
+    assert_same_files(&after.files, &model.files, command);
+    after
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for item in fs::read_dir(from).unwrap() {
+        let item = item.unwrap();
+        let target = to.join(item.file_name());
+        if item.file_type().unwrap().is_dir() {
+            copy_dir(&item.path(), &target);
+        } else {
+            fs::copy(item.path(), target).unwrap();
+        }
+    }
+}
+
+fn kill_everywhere(command: &str) {
+    let model = pictures_of(command);
+    let mut deaths = 0;
+    for point in points() {
+        let place = Place::new(&format!("killed-{command}"));
+        set_up(&place, command);
+        let before = place.picture();
+        let head = place.head_op();
+        let after = same_but_for_ids(&place, command, &model);
+        let when = format!("{command} at {point}");
+        let end = run_child(&place, command, &[("SM_FAILPOINT", &point)]);
+        deaths += (end == End::Died) as usize;
+        if command == "commit" {
+            let after = if place.head_op() == head {
+                before.clone()
+            } else {
+                place.picture()
+            };
+            assert_same_files(&after.files, &before.files, &when);
+            assert_recovers(&place, head, &before, &after, &when);
+        } else {
+            assert_recovers(&place, head, &before, &after, &when);
+        }
+    }
+
+    let least = if command == "commit" { 5 } else { 12 };
+    assert!(deaths >= least, "{command}: {deaths}");
+}
+
+#[test]
+fn killed_commit_recovers() {
+    kill_everywhere(COMMANDS[0]);
+}
+
+#[test]
+fn killed_switch_recovers() {
+    kill_everywhere(COMMANDS[1]);
+}
+
+#[test]
+fn killed_restore_recovers() {
+    kill_everywhere(COMMANDS[2]);
+}
+
+#[test]
+fn killed_merge_recovers() {
+    kill_everywhere(COMMANDS[3]);
+}
+
+#[test]
+fn killed_fast_forward_recovers() {
+    kill_everywhere(COMMANDS[4]);
+}
+
+#[test]
+fn killed_resolve_recovers() {
+    kill_everywhere(COMMANDS[5]);
+}
+
+#[test]
+fn killed_ignore_recovers() {
+    kill_everywhere(COMMANDS[6]);
+}
+
+#[test]
+fn killed_undo_recovers() {
+    kill_everywhere(COMMANDS[7]);
+}
+
+#[test]
+fn killed_redo_recovers() {
+    kill_everywhere(COMMANDS[8]);
+}
+
+#[test]
+fn a_killed_undo_of_a_killed_command_recovers() {
+    let mut deaths = 0;
+    for command in ["switch", "undo"] {
+        let model = pictures_of(command);
+        for first in ["apply-removed:2", "apply-replacing", "apply-placed:2"] {
+            for second in points() {
+                let place = Place::new(&format!("killed-twice-{command}"));
+                set_up(&place, command);
+                let before = place.picture();
+                let head = place.head_op();
+                let after = same_but_for_ids(&place, command, &model);
+                let end = run_child(&place, command, &[("SM_FAILPOINT", first)]);
+                assert_eq!(end, End::Died);
+                let end = run_child(&place, "undo", &[("SM_FAILPOINT", &second)]);
+                deaths += (end == End::Died) as usize;
+                let when = format!("{command} at {first}, undo at {second}");
+                let is_undone = place.repo().status().unwrap().interrupted.is_none();
+                let after = if is_undone { &before } else { &after };
+                assert_recovers(&place, head, &before, after, &when);
+            }
+        }
+    }
+
+    assert!(deaths > 60, "{deaths}");
+}
+
+#[test]
+fn a_failure_in_the_middle_is_put_back() {
+    for command in &COMMANDS[1..] {
+        for count in ["1", "2", "3"] {
+            let place = Place::new(&format!("failed-{command}"));
+            set_up(&place, command);
+            let before = place.picture();
+            let head = place.head_op();
+            let when = format!("{command} failing at {count}");
+            match run_child(&place, command, &[("SM_PLACE_FAILS", count)]) {
+                End::Refused(text) => assert!(text.contains("되돌렸습니다"), "{when}: {text}"),
+                end => assert!(end == End::Finished && count != "1", "{when}: {end:?}"),
+            }
+
+            if place.head_op() == head {
+                assert_same(&place.picture(), &before, &when);
+            }
+
+            let is_interrupted = place.repo().status().unwrap().interrupted.is_some();
+            assert!(!is_interrupted, "{when}");
+            place.assert_sound();
+        }
+    }
+}
+
+#[test]
+fn dying_while_putting_back_recovers() {
+    let mut deaths = 0;
+    for command in &COMMANDS[1..] {
+        let model = pictures_of(command);
+        for count in ["1", "3"] {
+            for point in ["apply-restoring", "apply-restoring:2", "apply-restoring:3"] {
+                let place = Place::new(&format!("dying-back-{command}"));
+                set_up(&place, command);
+                let before = place.picture();
+                let head = place.head_op();
+                let after = same_but_for_ids(&place, command, &model);
+                let settings = [("SM_PLACE_FAILS", count), ("SM_FAILPOINT", point)];
+                let end = run_child(&place, command, &settings);
+                deaths += (end == End::Died) as usize;
+                let when = format!("{command} failing at {count}, {point}");
+                assert_recovers(&place, head, &before, &after, &when);
+            }
+        }
+    }
+
+    assert!(deaths > 15, "{deaths}");
+}
+
+#[test]
+fn an_undo_that_fails_keeps_the_interrupted_command() {
+    let place = Place::new("undo-fails");
+    set_up(&place, "switch");
+    let before = place.picture();
+    let end = run_child(&place, "switch", &[("SM_FAILPOINT", "apply-placed:2")]);
+    assert_eq!(end, End::Died);
+    assert!(place.repo().status().unwrap().interrupted.is_some());
+    let half_done = snapshot(&place.root);
+    for settings in [[("SM_PLACE_FAILS", "1")], [("SM_PLACE_FAILS", "3")]] {
+        let end = run_child(&place, "undo", &settings);
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert!(place.repo().status().unwrap().interrupted.is_some());
+        assert_same_files(&snapshot(&place.root), &half_done, "put back");
+        place.assert_sound();
+    }
+
+    place.repo().undo(false).unwrap();
+    assert_same(&place.picture(), &before, "undo after failures");
+    place.assert_sound();
+}
+
+#[test]
+fn files_edited_after_a_kill_are_named_first() {
+    let place = Place::new("killed-then-edited");
+    set_up(&place, "switch");
+    let before = place.picture();
+    let end = run_child(&place, "switch", &[("SM_FAILPOINT", "apply-done")]);
+    assert_eq!(end, End::Died);
+    place.write("only/b/1", "그 사이에 고침");
+    let refused = place.repo().undo(false).unwrap_err().message;
+    assert!(refused.contains("only/b/1") && refused.contains("--force"));
+    place.repo().undo(true).unwrap();
+    assert_same(&place.picture(), &before, "forced");
+    place.repo().redo(false).unwrap();
+    assert_eq!(place.read("only/b/1"), "그 사이에 고침");
+    assert_eq!(place.read("only/b/2"), "b2");
+}
