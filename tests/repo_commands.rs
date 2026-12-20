@@ -3,6 +3,7 @@ mod repo_support;
 use std::fs;
 
 use repo_support::*;
+use sourcemanager::Result;
 use sourcemanager::repo::{
     Body, CommitOptions, DiffOptions, LogOptions, MergeOutcome, Repo, Resolution,
 };
@@ -1124,4 +1125,84 @@ fn a_merge_stops_at_a_damaged_ancestor() {
     let refused = place.repo().merge("main", None).unwrap_err();
     assert_eq!(refused.kind, sourcemanager::ErrorKind::Damaged, "{refused}");
     assert_same(&place.picture(), &before, "refused");
+}
+
+fn edited_unseen(name: &str, size: usize) -> (Place, Vec<u8>) {
+    let place = Place::new(&format!("unseen-{name}"));
+    place.write("a", "a".repeat(size));
+    place.write("b", "1");
+    place.commit("1");
+    place.repo().switch_to_new("b").unwrap();
+    place.write("a", "b".repeat(size));
+    place.commit("2");
+    place.repo().switch("main", false).unwrap();
+    match name {
+        "undo" => {
+            place.write("a", "c".repeat(size));
+            place.repo().restore(&[wpath("a")], None).unwrap();
+        }
+        "redo" => {
+            place.repo().restore(&[wpath("a")], Some("b")).unwrap();
+            place.repo().undo(false).unwrap();
+        }
+        _ => {}
+    }
+
+    for _ in 0..2 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(place.status().is_empty());
+    }
+
+    edit_leaving_no_trace(&place.path("a"));
+    assert!(place.status().is_empty(), "the edit must go unseen");
+    let edited = fs::read(place.path("a")).unwrap();
+    assert!(edited != "a".repeat(size).as_bytes());
+    (place, edited)
+}
+
+#[test]
+fn edits_that_leave_no_trace_are_seen_before_they_are_replaced() {
+    type Command<'a> = (&'a str, usize, &'a dyn Fn(&Repo, bool) -> Result<()>);
+    let commands: [Command; 6] = [
+        ("switch", 10, &|repo, _| repo.switch("b", false).map(drop)),
+        ("switch large", 5_000_000, &|repo, _| {
+            repo.switch("b", false).map(drop)
+        }),
+        ("restore", 10, &|repo, _| {
+            repo.restore(&[wpath("a")], Some("b")).map(drop)
+        }),
+        ("merge", 10, &|repo, _| repo.merge("b", None).map(drop)),
+        ("undo", 10, &|repo, force| repo.undo(force).map(drop)),
+        ("redo", 10, &|repo, force| repo.redo(force).map(drop)),
+    ];
+    for (name, size, run) in commands {
+        let (place, edited) = edited_unseen(name, size);
+        let before = place.picture();
+        let refused = run(&place.repo(), false).unwrap_err().message;
+        assert!(refused.contains("\n  a\n"), "{name}: {refused}");
+        assert!(refused.contains("다시 실행하면"), "{name}: {refused}");
+        assert_same(&place.picture(), &before, name);
+        assert!(place.repo().status().unwrap().interrupted.is_none());
+        if name == "merge" {
+            let refused = run(&place.repo(), false).unwrap_err().message;
+            assert!(refused.contains("저장하지 않은 변경"), "{refused}");
+            assert_eq!(place.status(), ["*a"]);
+            continue;
+        }
+
+        if matches!(name, "undo" | "redo") {
+            let refused = run(&place.repo(), false).unwrap_err().message;
+            assert!(refused.contains("--force"), "{name}: {refused}");
+        }
+
+        run(&place.repo(), true).unwrap();
+        assert!(fs::read(place.path("a")).unwrap() != edited, "{name}");
+        match name {
+            "undo" => drop(place.repo().redo(false).unwrap()),
+            _ => drop(place.repo().undo(false).unwrap()),
+        }
+
+        assert!(fs::read(place.path("a")).unwrap() == edited, "{name}");
+        place.assert_sound();
+    }
 }

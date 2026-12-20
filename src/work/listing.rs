@@ -26,6 +26,7 @@ pub struct WorkFile {
     pub content: Option<Ref>,
     pub is_settled: bool,
     pub is_linked: bool,
+    pub is_remembered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,10 +4,12 @@
 mod temporary;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use sourcemanager::Result;
@@ -200,6 +202,48 @@ pub fn describe(changes: &[Change]) -> Vec<String> {
 
 pub fn set_attributes(path: &Path, attributes: u32) {
     sourcemanager::win::set_attributes(path, attributes).unwrap();
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BasicInfo {
+    times: [i64; 4],
+    attributes: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandleEx(
+        file: *mut c_void,
+        class: i32,
+        info: *mut BasicInfo,
+        size: u32,
+    ) -> i32;
+    fn SetFileInformationByHandle(
+        file: *mut c_void,
+        class: i32,
+        info: *const BasicInfo,
+        size: u32,
+    ) -> i32;
+}
+
+pub fn edit_leaving_no_trace(path: &Path) {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let handle = file.as_raw_handle();
+    let mut info = BasicInfo::default();
+    let size = size_of::<BasicInfo>() as u32;
+    let read = unsafe { GetFileInformationByHandleEx(handle, 0, &mut info, size) };
+    assert!(read != 0);
+    let mut first = [0];
+    file.read_exact(&mut first).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&[first[0] ^ 1]).unwrap();
+    let set = unsafe { SetFileInformationByHandle(handle, 0, &info, size) };
+    assert!(set != 0);
 }
 
 pub fn plain(path: &Path) -> String {

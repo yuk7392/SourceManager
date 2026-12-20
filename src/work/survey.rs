@@ -134,6 +134,7 @@ impl Survey {
             {
                 file.content = cached.content;
                 file.is_settled = cached.is_settled;
+                file.is_remembered = cached.is_remembered;
             }
 
             Ok(seen)
@@ -252,6 +253,7 @@ fn join(folder: &Folder, known: Vec<Entry>, found: &Scan) -> (Vec<Entry>, usize)
         content,
         is_settled: false,
         is_linked: false,
+        is_remembered: false,
     };
     let added = |file: &ScannedFile| Entry {
         path: file.path.clone(),
@@ -291,6 +293,7 @@ fn join(folder: &Folder, known: Vec<Entry>, found: &Scan) -> (Vec<Entry>, usize)
                     content: Some(head),
                     is_settled: false,
                     is_linked: false,
+                    is_remembered: false,
                 });
                 joined.push(entry);
             }

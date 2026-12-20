@@ -148,6 +148,7 @@ impl<'a> Unpacker<'a> {
                 content: Some(content),
                 is_settled: true,
                 is_linked: flags & IS_LINKED != 0,
+                is_remembered: true,
             });
         }
 
@@ -233,6 +234,7 @@ mod tests {
                 content: Some(reference(seed)),
                 is_settled: true,
                 is_linked: seed == 9,
+                is_remembered: true,
             }),
         }
     }

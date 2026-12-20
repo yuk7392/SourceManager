@@ -247,7 +247,13 @@ impl Transaction {
             });
             (op_id, published.map_err(explain_unsettled)?)
         } else {
-            let mut held = Held::hold(folder, steps, &folders.goals)?;
+            let mut held = Held::hold(folder, steps, &folders.goals).map_err(|refused| {
+                if refused.is_cache_wrong {
+                    self.writer.forget_cache();
+                }
+
+                refused.error
+            })?;
             note_folder_names(&mut op, held.dirs_before(), &folders.settled);
             let op_id = self.writer.put(&op)?;
             self.writer.write_journal(&op_id)?;

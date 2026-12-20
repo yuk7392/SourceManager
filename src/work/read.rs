@@ -59,6 +59,7 @@ pub fn describe(folder: &Folder, info: &FileInfo, content: Option<Ref>, seen_at:
         content,
         is_settled: folder.is_settled(stat.last_change(), seen_at),
         is_linked: info.links > 1,
+        is_remembered: false,
     }
 }
 

@@ -344,6 +344,10 @@ impl Writer {
         replace_cache(&self.store.layout, bytes);
     }
 
+    pub fn forget_cache(&self) {
+        let _ = remove_if_present(&self.store.layout.cache());
+    }
+
     pub fn finish(mut self) {
         if self.pending().is_none() {
             let _ = self.clear_journal();

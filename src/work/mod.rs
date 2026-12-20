@@ -11,7 +11,7 @@ mod scan;
 mod survey;
 mod trees;
 
-pub use apply::{ApplyError, FolderGoals, Held, Step};
+pub use apply::{ApplyError, FolderGoals, Held, HoldError, Step};
 pub use cache::{load_cache, pack_cache};
 pub use dirs::{Place, Surroundings};
 pub use folder::{Folder, KEPT_ATTRIBUTES, is_reserved_name, now, unix_ms};

@@ -107,10 +107,32 @@ pub struct ApplyError {
     pub is_restored: bool,
 }
 
+#[derive(Debug)]
+pub struct HoldError {
+    pub error: Error,
+    pub is_cache_wrong: bool,
+}
+
+impl From<Error> for HoldError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            is_cache_wrong: false,
+        }
+    }
+}
+
+impl From<HoldError> for Error {
+    fn from(refused: HoldError) -> Self {
+        refused.error
+    }
+}
+
 enum Hold {
     Held(File),
     Locked,
     Changed,
+    Unnoticed,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -118,7 +140,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<'a> Held<'a> {
-    pub fn hold(folder: &'a Folder, steps: Vec<Step>, goals: &FolderGoals) -> Result<Self> {
+    pub fn hold(
+        folder: &'a Folder,
+        steps: Vec<Step>,
+        goals: &FolderGoals,
+    ) -> std::result::Result<Self, HoldError> {
         let mut held = Self {
             folder,
             items: Vec::new(),
@@ -713,13 +739,17 @@ fn write_new_file(store: &Store, tmp: &Path, path: &Path, value: FileValue) -> R
     }
 }
 
-fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
+fn hold_files(
+    folder: &Folder,
+    steps: &[Step],
+) -> std::result::Result<Vec<Option<File>>, HoldError> {
     let started = Instant::now();
     let mut files: Vec<Option<File>> = steps.iter().map(|_| None).collect();
     let mut waiting: Vec<usize> = (0..steps.len())
         .filter(|&index| steps[index].before.is_some())
         .collect();
     let mut changed = Vec::new();
+    let mut unnoticed = Vec::new();
     loop {
         let holds = parallel_map(&waiting, |&index| hold_file(folder, &steps[index]));
         let mut locked = Vec::new();
@@ -728,14 +758,28 @@ fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
                 Hold::Held(file) => files[index] = Some(file),
                 Hold::Locked => locked.push(index),
                 Hold::Changed => changed.push(&steps[index].path),
+                Hold::Unnoticed => unnoticed.push(&steps[index].path),
             }
+        }
+
+        if !unnoticed.is_empty() {
+            let error = Error::stopped(format!(
+                "`sm status`에 나오지 않던 변경이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n\
+                 다시 실행하면 이 파일을 저장하지 않은 변경으로 다룹니다.",
+                folder.list(unnoticed)
+            ));
+            return Err(HoldError {
+                error,
+                is_cache_wrong: true,
+            });
         }
 
         if !changed.is_empty() {
             return Err(Error::stopped(format!(
                 "명령이 도는 사이에 바뀐 파일이 있어 멈췄습니다. 바꾼 것은 없습니다.{}\n다시 실행하세요.",
                 folder.list(changed)
-            )));
+            ))
+            .into());
         }
 
         if locked.is_empty() {
@@ -748,7 +792,8 @@ fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
                 "다른 프로그램이 쓰고 있는 파일이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n\
                  그 프로그램을 닫고 다시 실행하세요.",
                 folder.list(names)
-            )));
+            ))
+            .into());
         }
 
         std::thread::sleep(Duration::from_millis(50));
@@ -777,7 +822,8 @@ fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
         return Ok(Hold::Changed);
     }
 
-    if expected.is_settled && stat_of(&info) == expected.stat {
+    let is_stat_same = stat_of(&info) == expected.stat;
+    if expected.is_settled && is_stat_same && !expected.is_remembered {
         return Ok(Hold::Held(file));
     }
 
@@ -787,9 +833,14 @@ fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
         Err(error) if is_held_by_others(&error) => return Ok(Hold::Locked),
         Err(error) => return Err(at(error)),
     };
+    if win::file_info(&readable).map_err(at)?.file_id != info.file_id {
+        return Ok(Hold::Changed);
+    }
+
     let seen = digest_file(&readable, info.size, &|reader| compute_ref(reader))?;
     Ok(match seen {
         Digested::Content(seen) if seen == content => Hold::Held(file),
+        Digested::Content(_) if is_stat_same && expected.is_remembered => Hold::Unnoticed,
         Digested::Content(_) => Hold::Changed,
         Digested::Failed(error) if is_held_by_others(&error) => Hold::Locked,
         Digested::Failed(error) => return Err(at(error)),
