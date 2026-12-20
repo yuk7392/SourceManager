@@ -4,6 +4,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use crate::win::show_path as show;
 use crate::{Error, Result, win};
 
 pub type ProjectId = [u8; 16];
@@ -85,16 +86,8 @@ impl Layout {
     }
 }
 
-pub fn show(path: &Path) -> String {
-    let text = path.display().to_string();
-    match text.strip_prefix(r"\\?\UNC\") {
-        Some(share) => format!(r"\\{share}"),
-        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
-    }
-}
-
 pub fn at(path: &Path) -> impl Fn(io::Error) -> Error + '_ {
-    move |error| Error::new(crate::ErrorKind::Io, format!("{}: {error}", show(path)))
+    move |error| Error::at_path(path, &error)
 }
 
 pub fn format_text(project: &ProjectId) -> String {
@@ -157,24 +150,13 @@ pub fn is_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
-fn is_held_briefly(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(win::ERROR_ACCESS_DENIED | win::ERROR_SHARING_VIOLATION | win::ERROR_DELETE_PENDING)
-    )
-}
-
-pub fn retry<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for delay_ms in [1, 2, 5, 10, 20, 50, 100, 200, 300] {
-        match attempt() {
-            Err(error) if is_held_briefly(&error) => {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            finished => return finished,
-        }
-    }
-
-    attempt()
+pub fn retry<T>(attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const HELD_BRIEFLY: [i32; 3] = [
+        win::ERROR_ACCESS_DENIED,
+        win::ERROR_SHARING_VIOLATION,
+        win::ERROR_DELETE_PENDING,
+    ];
+    win::retry_on(&HELD_BRIEFLY, Duration::from_millis(700), attempt)
 }
 
 pub fn create_dir(path: &Path) -> Result<()> {

@@ -1,5 +1,6 @@
 use crate::codec::sha256::Sha256;
 use crate::error::{Error, ErrorKind, Result};
+use crate::win::{self, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -184,25 +185,10 @@ fn unchanged(reason: impl fmt::Display) -> Error {
     Error::stopped(format!("{reason}. 쓰던 프로그램은 그대로입니다."))
 }
 
-const ERROR_ACCESS_DENIED: i32 = 5;
-const ERROR_SHARING_VIOLATION: i32 = 32;
 const HELD_FILE_PATIENCE: Duration = Duration::from_secs(2);
 
-fn while_held<T>(codes: &[i32], mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let started = Instant::now();
-    loop {
-        match action() {
-            Err(error)
-                if error
-                    .raw_os_error()
-                    .is_some_and(|code| codes.contains(&code))
-                    && started.elapsed() < HELD_FILE_PATIENCE =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => return result,
-        }
-    }
+fn while_held<T>(codes: &[i32], action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    win::retry_on(codes, HELD_FILE_PATIENCE, action)
 }
 
 struct Scratch {

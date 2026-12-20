@@ -6,6 +6,7 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use crate::wpath;
 
@@ -27,21 +28,41 @@ pub const FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 pub const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 pub const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+pub const ERROR_PATH_NOT_FOUND: i32 = 3;
 pub const ERROR_ACCESS_DENIED: i32 = 5;
+pub const ERROR_WRITE_PROTECT: i32 = 19;
+pub const ERROR_NOT_READY: i32 = 21;
 pub const ERROR_SHARING_VIOLATION: i32 = 32;
+pub const ERROR_LOCK_VIOLATION: i32 = 33;
+pub const ERROR_HANDLE_DISK_FULL: i32 = 39;
+pub const ERROR_DEV_NOT_EXIST: i32 = 55;
+pub const ERROR_DISK_FULL: i32 = 112;
+pub const ERROR_INVALID_NAME: i32 = 123;
+pub const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
 pub const ERROR_DELETE_PENDING: i32 = 303;
+pub const ERROR_NO_SUCH_DEVICE: i32 = 433;
+pub const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
 
 const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_NO_MORE_FILES: i32 = 18;
+const ERROR_CRC: i32 = 23;
+const ERROR_SECTOR_NOT_FOUND: i32 = 27;
+const ERROR_READ_FAULT: i32 = 30;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_INVALID_LEVEL: i32 = 124;
+const ERROR_IO_DEVICE: i32 = 1117;
 
 const ACCESS_LIST_DIRECTORY: u32 = 0x1;
 const ACCESS_READ_ATTRIBUTES: u32 = 0x80;
 const ACCESS_WRITE_ATTRIBUTES: u32 = 0x100;
 const ACCESS_DELETE: u32 = 0x1_0000;
 const ACCESS_SYNCHRONIZE: u32 = 0x10_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+
+const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 const CLASS_BASIC: i32 = 0;
 const CLASS_RENAME: i32 = 3;
@@ -351,6 +372,46 @@ impl DirBuffer {
     }
 }
 
+pub fn show_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+    }
+}
+
+pub fn is_unreadable_media(code: i32) -> bool {
+    matches!(
+        code,
+        ERROR_CRC | ERROR_SECTOR_NOT_FOUND | ERROR_READ_FAULT | ERROR_IO_DEVICE
+    )
+}
+
+pub fn retry_on<T>(
+    codes: &[i32],
+    patience: Duration,
+    mut action: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    const LONGEST_PAUSE: Duration = Duration::from_millis(100);
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
+
+    loop {
+        match action() {
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|code| codes.contains(&code))
+                    && started.elapsed() < patience =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            finished => return finished,
+        }
+    }
+}
+
 pub fn open_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(ACCESS_LIST_DIRECTORY | ACCESS_READ_ATTRIBUTES | ACCESS_SYNCHRONIZE)
@@ -431,7 +492,7 @@ fn list_dir_without_ids(path: &Path) -> io::Result<Vec<DirEntry>> {
             let opened = open_for_info(&item.path());
             reparse_tag = match opened.and_then(|file| file_info(&file)) {
                 Ok(info) => info.reparse_tag,
-                Err(_) if kind.is_symlink_dir() || kind.is_symlink_file() => 0xA000_000C,
+                Err(_) if kind.is_symlink_dir() || kind.is_symlink_file() => REPARSE_TAG_SYMLINK,
                 Err(error) => return Err(error),
             };
         }
@@ -470,8 +531,6 @@ pub fn open_for_move(path: &Path) -> io::Result<File> {
 }
 
 pub fn create_for_move(path: &Path) -> io::Result<File> {
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_READ: u32 = 0x8000_0000;
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -610,7 +669,6 @@ pub fn flush_file(file: &File) -> io::Result<()> {
 }
 
 pub fn flush_dir(path: &Path) -> io::Result<()> {
-    const GENERIC_WRITE: u32 = 0x4000_0000;
     OpenOptions::new()
         .access_mode(GENERIC_WRITE)
         .share_mode(SHARE_ALL)
