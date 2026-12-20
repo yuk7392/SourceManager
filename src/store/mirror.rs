@@ -8,8 +8,8 @@ use super::head::{Head, write_head};
 use super::layout::{Layout, acquire_lock, at, read_format, retry, show, write_at};
 use super::message;
 use super::record::{Position, read_fully};
-use super::writer::{begin_new, finish_new, prepare_for_writing};
-use super::{JournalState, Op, Store};
+use super::writer::{Writer, begin_new, finish_new, prepare_for_writing};
+use super::{Id, JournalState, Op, Store};
 use crate::{Error, ErrorKind, Result, win};
 
 const COPY_SIZE: usize = 4 * 1024 * 1024;
@@ -195,6 +195,34 @@ impl Mirror<'_> {
     }
 
     pub fn publish(mut self) -> Result<()> {
+        self.place_head()?;
+        if self.is_new {
+            finish_new(&self.target.layout)?;
+        }
+
+        self.target.index.save(self.target.head.end);
+        Ok(())
+    }
+
+    pub fn publish_followed_by(
+        mut self,
+        next_op: impl FnOnce(&Writer) -> Result<Id>,
+    ) -> Result<()> {
+        if !self.is_new {
+            return Err(message::internal("이미 있는 사본에 이어 쓰기"));
+        }
+
+        self.place_head()?;
+        let layout = self.target.layout.clone();
+        let mut writer = Writer::around(self.target, self._lock)?;
+        let op = next_op(&writer)?;
+        writer.publish(&op)?;
+        finish_new(&layout)?;
+        writer.save_index();
+        Ok(())
+    }
+
+    fn place_head(&mut self) -> Result<()> {
         let head = Head {
             sequence: self.target.head.sequence + 1,
             ..self.source.head
@@ -204,12 +232,7 @@ impl Mirror<'_> {
         }
 
         write_head(&self.target.layout, &self.target.project, head)?;
-        if self.is_new {
-            finish_new(&self.target.layout)?;
-        }
-
         self.target.head = head;
-        self.target.index.save(head.end);
         Ok(())
     }
 }

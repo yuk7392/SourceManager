@@ -1,9 +1,8 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::status::unsaved_changes;
-use super::transaction::Plan;
-use super::{Reading, Repo, STORE_DIR, head_commit, real_path, tree_of};
-use crate::store::{CheckReport, FileValue, Id, Store, Writer};
+use super::{Reading, Repo, STORE_DIR, head_commit, real_path, timestamp, tree_of};
+use crate::store::{CheckReport, FileValue, Id, Op, OpKind, Store, Writer};
 use crate::work::{Folder, Held, Listing, Step, WorkFile, list_files, pack_cache};
 use crate::wpath::WPath;
 use crate::{Error, Result, win};
@@ -189,6 +188,24 @@ fn is_inside(path: &Path, dir: &Path) -> Result<bool> {
         .any(|path| path == dir || wanted.is_some() && identity_of(path) == wanted))
 }
 
+fn start_without_merge(writer: &Writer, reading: &Reading) -> Result<Id> {
+    let mut state = reading.state.clone();
+    state.merge = None;
+    writer.put(&Op {
+        previous: reading.op_id,
+        kind: OpKind::Normal,
+        time: timestamp()?,
+        command: "clone".to_owned(),
+        message: "진행 중이던 병합 그만두기".to_owned(),
+        state_before: Id::NONE,
+        state_after: writer.put(&state)?,
+        target: Id::NONE,
+        below: Id::NONE,
+        redo_below: Id::NONE,
+        changes: Vec::new(),
+    })
+}
+
 fn remember(repo: &Repo, tree: Id, placed: Vec<(WPath, Option<WorkFile>)>) -> Result<()> {
     let writer = Writer::open(&repo.store_root())?;
     let mut listing = Listing::empty();
@@ -260,24 +277,15 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
     held.prepare(store, &new_tmp_path)?;
     held.apply(store, &new_tmp_path)
         .map_err(|failure| failure.error)?;
-    mirror.publish()?;
-    let placed = held.into_results();
-
-    let repo = Repo::open(&root)?;
     let was_merging = state.merge.is_some();
     if was_merging {
-        let transaction = repo.begin()?;
-        let mut state = state.clone();
-        state.merge = None;
-        transaction.commit_as_start(Plan {
-            command: "clone".to_owned(),
-            message: "진행 중이던 병합 그만두기".to_owned(),
-            state,
-            steps: Vec::new(),
-            listing: None,
-        })?;
+        mirror.publish_followed_by(|writer| start_without_merge(writer, reading))?;
+    } else {
+        mirror.publish()?;
     }
 
+    let placed = held.into_results();
+    let repo = Repo::open(&root)?;
     let _ = remember(&repo, tree, placed);
     Ok(CloneOutcome {
         root: target.to_path_buf(),

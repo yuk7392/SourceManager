@@ -74,7 +74,7 @@ impl Writer {
         Self::around(store, lock)
     }
 
-    fn around(store: Store, lock: File) -> Result<Self> {
+    pub(super) fn around(store: Store, lock: File) -> Result<Self> {
         let mut prefix = [0; 4];
         win::fill_random(&mut prefix)?;
         Ok(Self {

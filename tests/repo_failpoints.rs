@@ -82,6 +82,11 @@ fn run(repo: &Repo, command: &str) -> Result<()> {
         "ignore" => repo.ignore(&["*.tmp"]).map(drop),
         "undo" => repo.undo(false).map(drop),
         "redo" => repo.redo(false).map(drop),
+        "clone" => {
+            let folder = repo.root().parent().unwrap();
+            let copy = folder.join("usb").join("project");
+            Repo::clone(&copy, &folder.join("cloned"), &mut |_, _, _| {}).map(drop)
+        }
         other => panic!("{other}"),
     }
 }
@@ -515,4 +520,49 @@ fn putting_back_keeps_the_access_of_folders() {
     let wanted = access_of_new_file(&dir);
     assert!(access_of(&dir.join("main")) == wanted);
     assert!(wanted != access_of_new_file(&place.root));
+}
+
+#[test]
+fn a_killed_clone_is_whole_or_not_a_project() {
+    let place = Place::new("killed-clone");
+    set_up(&place, "resolve");
+    place
+        .repo()
+        .backup(&place.beside("usb"), &mut |_, _, _| {})
+        .unwrap();
+    let target = place.beside("cloned");
+    let mut deaths = 0;
+    let mut whole = 0;
+    let points: Vec<String> = points()
+        .into_iter()
+        .flat_map(|name| [name.clone(), format!("{name}:2"), format!("{name}:3")])
+        .filter(|name| name.matches(':').count() < 2)
+        .collect();
+    for point in points {
+        let end = run_child(&place, "clone", &[("SM_FAILPOINT", &point)]);
+        deaths += (end == End::Died) as usize;
+        let opened = Repo::open(&target).and_then(|repo| Ok((repo.status()?, repo)));
+        match opened {
+            Ok((status, repo)) => {
+                whole += 1;
+                assert!(status.merge.is_none(), "{point}");
+                assert_eq!(describe(&status.changes), Vec::<String>::new(), "{point}");
+                assert!(repo.undo_list(1).unwrap().is_empty(), "{point}");
+                assert!(repo.undo(true).is_err(), "{point}");
+                assert!(repo.verify(&mut |_, _| {}).unwrap().is_sound, "{point}");
+                repo.create_branch("next", None).unwrap();
+            }
+            Err(error) => {
+                assert_eq!(end, End::Died, "{point}");
+                let is_unfinished = ["만들기가 끝나지 않은", "기록이 아닙니다"]
+                    .iter()
+                    .any(|text| error.message.contains(text));
+                assert!(is_unfinished, "{point}: {error}");
+            }
+        }
+
+        fs::remove_dir_all(&target).unwrap();
+    }
+
+    assert!(deaths > 15 && whole > 5, "{deaths} {whole}");
 }

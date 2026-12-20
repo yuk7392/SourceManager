@@ -188,16 +188,6 @@ impl Transaction {
     }
 
     pub fn commit(self, plan: Plan) -> Result<Id> {
-        let state_before = self.op.state_after;
-        let below = Tops::after(self.op_id, &self.op).undo;
-        self.record(plan, state_before, below)
-    }
-
-    pub(super) fn commit_as_start(self, plan: Plan) -> Result<Id> {
-        self.record(plan, Id::NONE, Id::NONE)
-    }
-
-    fn record(self, plan: Plan, state_before: Id, below: Id) -> Result<Id> {
         let state_after = self.writer.put(&plan.state)?;
         let op = Op {
             previous: self.op_id,
@@ -205,10 +195,10 @@ impl Transaction {
             time: timestamp()?,
             command: plan.command,
             message: plan.message,
-            state_before,
+            state_before: self.op.state_after,
             state_after,
             target: Id::NONE,
-            below,
+            below: Tops::after(self.op_id, &self.op).undo,
             redo_below: Id::NONE,
             changes: changes_of(&plan.steps),
         };
