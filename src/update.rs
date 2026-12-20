@@ -615,10 +615,11 @@ fn check_first_run(program: &Path, expected: Version, limit: Duration) -> Result
 fn first_line_of_version(program: &Path, limit: Duration) -> Option<String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const LONGEST_REPLY: u64 = 4096;
+    let program = win::verbatim(program).ok()?;
     let deadline = Instant::now() + limit;
     let mut child = win::without_error_windows(|| {
         while_held(&[ERROR_SHARING_VIOLATION], || {
-            Command::new(program)
+            Command::new(&program)
                 .arg("--version")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -2079,6 +2080,29 @@ mod tests {
             setup.current = version("0.2.0");
             run_update(&setup, &program).unwrap();
             assert_eq!(folder.names(), ["sm.exe"]);
+        }
+    }
+
+    #[test]
+    fn a_program_deep_inside_long_folders_is_updated() {
+        let new = new_program("sm 0.2.0");
+        let server = Server::offering("0.2.0", new.clone());
+        for length in [230, 238, 250, 259, 300] {
+            let top = Folder::new();
+            let mut folder = win::verbatim(&top.0).unwrap();
+            let mut missing = length - win::show_path(&folder).encode_utf16().count() - 7;
+            while missing > 0 {
+                let part = missing.min(80);
+                folder.push("n".repeat(part - 1));
+                missing -= part;
+            }
+
+            fs::create_dir_all(&folder).unwrap();
+            let program = PathBuf::from(win::show_path(&folder.join("sm.exe")));
+            fs::write(&program, OLD_PROGRAM).unwrap();
+            let outcome = run_update(&setup(&server), &program);
+            assert!(outcome.is_ok(), "{length}: {outcome:?}");
+            assert_eq!(fs::read(&program).unwrap(), new);
         }
     }
 
