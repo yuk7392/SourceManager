@@ -689,7 +689,7 @@ mod decoder {
 mod encoder {
     use super::*;
 
-    const PART_LIMIT: usize = 1 << 30;
+    const LONGEST_INPUT: usize = 1 << 30;
     const LITLEN_LIMIT: u32 = 14;
     const DISTANCE_LIMIT: u32 = 15;
     const PRECODE_LIMIT: u32 = 7;
@@ -718,18 +718,11 @@ mod encoder {
     const PACKED_COUNT_SHIFT: u32 = 24;
 
     pub fn compress(input: &[u8]) -> Vec<u8> {
-        compress_in_parts(input, PART_LIMIT)
-    }
-
-    pub(super) fn compress_in_parts(input: &[u8], part_limit: usize) -> Vec<u8> {
         let mut writer = BitWriter::default();
-        if input.is_empty() {
-            write_block(&mut writer, input, &mut Block::default(), true);
-        }
-
-        let mut parts = input.chunks(part_limit).peekable();
-        while let Some(part) = parts.next() {
-            compress_part(part, parts.peek().is_none(), &mut writer);
+        if input.len() > LONGEST_INPUT {
+            write_stored(&mut writer, input, true);
+        } else {
+            write_blocks(&mut writer, input);
         }
 
         writer.finish()
@@ -1068,7 +1061,7 @@ mod encoder {
         length
     }
 
-    fn compress_part(input: &[u8], is_last: bool, writer: &mut BitWriter) {
+    fn write_blocks(writer: &mut BitWriter, input: &[u8]) {
         let valuation = Valuation::sample(input);
         let mut finder = MatchFinder::new(input);
         let mut block = Block::default();
@@ -1138,7 +1131,7 @@ mod encoder {
             last_match_end = position;
         }
 
-        write_block(writer, input, &mut block, is_last);
+        write_block(writer, input, &mut block, true);
     }
 
     struct PrefixCode<const SYMBOLS: usize> {
@@ -1499,26 +1492,5 @@ mod encoder {
 
         writer.put_packed(pack(END_OF_BLOCK));
         writer.flush();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parts_join_into_one_stream() {
-        let whole: Vec<u8> = (0..50_000u32)
-            .flat_map(|index| format!("{} ", index.wrapping_mul(index) % 977).into_bytes())
-            .collect();
-        for part_limit in [1, 3, 1000, 65_535, 65_536, whole.len() - 1, whole.len()] {
-            let input = &whole[..whole.len().min(part_limit * 2000)];
-            let packed = encoder::compress_in_parts(input, part_limit);
-            assert_eq!(
-                decompress(&packed, input.len()).as_deref(),
-                Ok(input),
-                "part limit {part_limit}"
-            );
-        }
     }
 }
