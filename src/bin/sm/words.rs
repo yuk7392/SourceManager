@@ -126,6 +126,13 @@ pub fn say_links(screen: &mut Screen, repo: &Repo, links: &[WPath]) {
     list_paths(screen, repo, links.iter(), FEW);
 }
 
+pub fn say_way_without_copy(screen: &mut Screen) {
+    screen.line(
+        "사본이 없으면 지금 폴더의 파일을 다른 곳에 복사해 두고, \
+         .sm 폴더를 프로젝트 밖으로 옮긴 뒤 sm init으로 새로 시작할 수 있습니다.",
+    );
+}
+
 pub fn when(screen: &Screen, at: &Timestamp) -> String {
     screen.paint(Style::Faint, &time::to_minute(at))
 }

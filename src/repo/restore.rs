@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::branch::say_where_shelved;
 use super::names::find_commit;
 use super::selection::Selection;
 use super::transaction::{Plan, steps_to};
@@ -49,8 +50,9 @@ impl Repo {
         let unmatched = selection.unmatched();
         if !unmatched.is_empty() {
             return Err(Error::stopped(format!(
-                "저장된 적이 없는 파일이라 되돌릴 내용이 없습니다. 바뀐 것은 없습니다.{}",
-                transaction.folder().list(&unmatched)
+                "저장된 적이 없는 파일이라 되돌릴 내용이 없습니다. 바뀐 것은 없습니다.{}{}",
+                transaction.folder().list(&unmatched),
+                say_where_shelved(&transaction, &unmatched)?
             )));
         }
 

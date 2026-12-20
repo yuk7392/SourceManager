@@ -1,7 +1,8 @@
 use sourcemanager::Result;
-use sourcemanager::repo::UndoEntry;
+use sourcemanager::repo::{Interrupted, UndoEntry};
 use sourcemanager::text::json::Json;
 
+use super::status::say_interrupted;
 use crate::arguments::{Arguments, JSON, Opt};
 use crate::command::{Command, Ending, Group, Takes, misused, open_repo};
 use crate::screen::{Screen, Style};
@@ -85,6 +86,28 @@ fn list(wants_json: bool, screen: &mut Screen) -> Result<Ending> {
             ("redo", fields::list(&redo, describe)),
         ]));
         return Ok(Ending::Finished);
+    }
+
+    match repo.interrupted()? {
+        Some(Interrupted::Command {
+            command,
+            message,
+            time,
+        }) => {
+            let notice = "도중에 끊긴 명령이 있습니다. sm undo는 이 명령부터 되돌립니다.";
+            screen.line(screen.paint(Style::Bad, notice));
+            screen.line(format!(
+                "  {}  {}",
+                words::when(screen, &time),
+                words::command_text(&command, &message)
+            ));
+            screen.blank();
+        }
+        Some(unknown) => {
+            say_interrupted(screen, &unknown);
+            return Ok(Ending::Finished);
+        }
+        None => {}
     }
 
     if undo.is_empty() {

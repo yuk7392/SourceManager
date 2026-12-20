@@ -3,6 +3,8 @@ use sourcemanager::repo::{
     Change, ChangeKind, ConflictStatus, Interrupted, MergeStatus, Repo, Status,
 };
 use sourcemanager::text::json::Json;
+use sourcemanager::win::show_path;
+use sourcemanager::wpath::quote_for_shell;
 
 use crate::arguments::{Arguments, JSON};
 use crate::command::{Command, Ending, Group, Takes, open_repo};
@@ -43,16 +45,13 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
     screen.line(format!("지금 브랜치: {branch}{note}"));
     screen.blank();
     if status.is_another_command_running {
-        screen.line(screen.paint(
-            Style::Bad,
-            "다른 sm 명령이 도는 중입니다. 아래 내용은 바뀌는 도중의 모습일 수 있습니다.",
-        ));
-        screen.line("그 명령이 끝난 뒤 다시 확인하세요.");
+        say_running(screen, "아래");
         screen.blank();
     }
 
     if let Some(interrupted) = &status.interrupted {
         say_interrupted(screen, interrupted);
+        screen.blank();
     }
 
     if let Some(merge) = &status.merge {
@@ -65,7 +64,9 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
             words::list_changes(screen, repo, &others, usize::MAX);
         }
 
-        conflicts::guide(screen, repo, merge);
+        if status.interrupted.is_none() {
+            conflicts::guide(screen, repo, merge);
+        }
     } else {
         show_changes(screen, repo, status);
     }
@@ -83,6 +84,48 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
     }
 
     words::say_links(screen, repo, &status.links);
+    say_shelved(screen, &status.branches_with_shelf);
+    let is_anything_listed = !status.changes.is_empty()
+        || status.merge.is_some()
+        || !status.unreadable.is_empty()
+        || !status.links.is_empty();
+    if !is_anything_listed {
+        return;
+    }
+
+    if status.is_another_command_running {
+        screen.blank();
+        say_running(screen, "위");
+    }
+
+    if let Some(interrupted) = &status.interrupted {
+        screen.blank();
+        say_interrupted(screen, interrupted);
+    }
+}
+
+fn say_running(screen: &mut Screen, which: &str) {
+    let text =
+        format!("다른 sm 명령이 실행 중입니다. {which} 내용은 바뀌는 도중의 모습일 수 있습니다.");
+    screen.line(screen.paint(Style::Bad, &text));
+    screen.line("그 명령이 끝난 뒤 다시 확인하세요.");
+}
+
+fn say_shelved(screen: &mut Screen, branches: &[String]) {
+    const MOST: usize = 3;
+    if branches.is_empty() {
+        return;
+    }
+
+    let few = &branches[..branches.len().min(MOST)];
+    let names = match branches.len() - few.len() {
+        0 => few.join(", "),
+        more => format!("{} 외 {more}개", few.join(", ")),
+    };
+    screen.blank();
+    screen.line(format!(
+        "{names} 브랜치에 저장하지 않은 변경이 보관되어 있습니다. 그 브랜치로 옮기면 되살아납니다."
+    ));
 }
 
 fn show_changes(screen: &mut Screen, repo: &Repo, status: &Status) {
@@ -94,6 +137,17 @@ fn show_changes(screen: &mut Screen, repo: &Repo, status: &Status) {
     screen.line(format!("저장하지 않은 변경 {}개", status.changes.len()));
     words::list_changes(screen, repo, &status.changes, usize::MAX);
     if status.interrupted.is_some() {
+        return;
+    }
+
+    if status.has_no_files {
+        let root = quote_for_shell(show_path(repo.root()));
+        screen.blank();
+        screen.line("이 폴더에는 파일이 하나도 없습니다. 백업 사본이면 새 폴더에 되살려서 쓰세요.");
+        screen.hints(&[
+            ("사본에서 되살리려면", &format!("sm clone {root} <새 폴더>")),
+            ("지운 파일을 모두 되돌리려면", "sm restore ."),
+        ]);
         return;
     }
 
@@ -119,7 +173,7 @@ fn without_conflicts(changes: &[Change], merge: &MergeStatus) -> Vec<Change> {
         .collect()
 }
 
-fn say_interrupted(screen: &mut Screen, interrupted: &Interrupted) {
+pub fn say_interrupted(screen: &mut Screen, interrupted: &Interrupted) {
     match interrupted {
         Interrupted::Command {
             command,
@@ -145,10 +199,9 @@ fn say_interrupted(screen: &mut Screen, interrupted: &Interrupted) {
                 ("손상을 검사하려면", "sm verify"),
                 ("백업에서 되살리려면", "sm clone <사본> <새 폴더>"),
             ]);
+            words::say_way_without_copy(screen);
         }
     }
-
-    screen.blank();
 }
 
 fn describe(status: &Status) -> Json {

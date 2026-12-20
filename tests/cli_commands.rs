@@ -613,7 +613,7 @@ fn a_merge_tells_what_stays_on_the_other_branch() {
 #[test]
 fn the_status_warns_while_another_command_runs() {
     let project = Project::with_commit("cli-running");
-    let warning = "다른 sm 명령이 도는 중입니다";
+    let warning = "다른 sm 명령이 실행 중입니다";
     let field = |is_running| format!("\"is_another_command_running\":{is_running}}}\n");
     let repo = project.repo();
     let running = repo.begin().unwrap();

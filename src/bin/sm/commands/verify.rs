@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sourcemanager::Result;
 use sourcemanager::repo::{Affected, Owner, Repo, VerifyReport};
 use sourcemanager::store::{Cause, Damage, Id, Kind};
@@ -48,6 +50,11 @@ fn show(screen: &mut Screen, repo: &Repo, report: &VerifyReport) {
         screen.line(screen.paint(Style::Bad, "기록이 손상되었습니다."));
     }
 
+    if report.is_present_state_lost {
+        let text = "지금 상태를 읽을 수 없어 이 프로젝트에서는 다른 sm 명령을 쓸 수 없습니다.";
+        screen.line(screen.paint(Style::Bad, text));
+    }
+
     screen.line(format!(
         "검사한 것: commit {}개, 명령 기록 {}개, 모두 {}",
         report.commits,
@@ -66,10 +73,30 @@ fn show(screen: &mut Screen, repo: &Repo, report: &VerifyReport) {
         return;
     }
 
-    show_affected(screen, repo, &report.affected);
+    let is_anything_lost = report.check.damages.iter().any(|damage| damage.is_lost);
+    let is_journal_damaged = report.check.is_journal_damaged;
+    if is_journal_damaged {
+        screen.blank();
+        screen.line("도중에 끊긴 명령을 되돌리는 데 쓰는 기록이 손상되었습니다.");
+        screen.line("그 명령이 지금 폴더의 파일을 어디까지 바꿨는지는 알 수 없습니다.");
+    }
+
+    if is_anything_lost || !report.affected.is_empty() {
+        show_affected(screen, repo, &report.affected);
+    } else {
+        screen.line("저장한 commit의 내용은 모두 온전합니다.");
+    }
+
     screen.blank();
-    screen.line("먼저 지금 폴더의 파일을 다른 드라이브에 복사해 두세요. 폴더의 파일은 이 손상과 무관합니다.");
+    let advice = "먼저 지금 폴더의 파일을 다른 드라이브에 복사해 두세요.";
+    if is_journal_damaged {
+        screen.line(advice);
+    } else {
+        screen.line(format!("{advice} 폴더의 파일은 이 손상과 무관합니다."));
+    }
+
     screen.hints(&[("백업에서 되살리려면", "sm clone <사본> <새 폴더>")]);
+    words::say_way_without_copy(screen);
 }
 
 fn show_affected(screen: &mut Screen, repo: &Repo, affected: &[Affected]) {
@@ -81,18 +108,24 @@ fn show_affected(screen: &mut Screen, repo: &Repo, affected: &[Affected]) {
 
     screen.line("영향받은 commit과 파일");
     let mut last_owner = None;
-    let mut commands = Vec::new();
+    let mut commands = HashSet::new();
     for one in affected {
-        if let Owner::Command { id, .. } = &one.owner {
-            if !commands.contains(id) {
-                commands.push(*id);
+        let owner = match &one.owner {
+            Owner::Command { id, .. } => {
+                commands.insert(*id);
+                continue;
             }
-
-            continue;
-        }
-
+            Owner::Commit { id, message } => {
+                let message = match words::first_line(message) {
+                    "" => "(설명을 읽을 수 없습니다)",
+                    message => message,
+                };
+                let id = screen.paint(Style::Notice, &id.short());
+                format!("{id}  {message}")
+            }
+            Owner::Shelf { branch } => format!("{branch} 브랜치에 보관된 변경"),
+        };
         if last_owner != Some(&one.owner) {
-            let owner = owner_text(screen, &one.owner);
             screen.line(format!("  {owner}"));
             last_owner = Some(&one.owner);
         }
@@ -105,24 +138,9 @@ fn show_affected(screen: &mut Screen, repo: &Repo, affected: &[Affected]) {
 
     if !commands.is_empty() {
         screen.line(format!(
-            "  취소 기록 {}개 (sm undo로 그 명령을 취소하지 못할 수 있습니다)",
+            "  명령 기록 {}개 (sm undo로 그 명령을 취소하지 못할 수 있습니다)",
             commands.len()
         ));
-    }
-}
-
-fn owner_text(screen: &Screen, owner: &Owner) -> String {
-    match owner {
-        Owner::Commit { id, message } => {
-            let message = match words::first_line(message) {
-                "" => "(설명을 읽을 수 없습니다)",
-                message => message,
-            };
-            let id = screen.paint(Style::Notice, &id.short());
-            format!("{id}  {message}")
-        }
-        Owner::Shelf { branch } => format!("{branch} 브랜치에 보관된 변경"),
-        Owner::Command { message, .. } => message.clone(),
     }
 }
 

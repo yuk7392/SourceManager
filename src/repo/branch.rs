@@ -4,8 +4,8 @@ use super::resolve::StartedMerge;
 use super::transaction::{Plan, Transaction};
 use super::{Repo, find_branch, head_commit, no_such_branch, tree_of};
 use crate::store::{Branch, Commit, Id, State, Store};
-use crate::work::diff_trees;
-use crate::wpath::quote_for_shell;
+use crate::work::{diff_trees, find_in_tree, find_matching};
+use crate::wpath::{WPath, quote_for_shell};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +141,32 @@ fn count_shelved(store: &Store, branch: &Branch) -> Result<usize> {
 
     let tree = tree_of(store, branch.commit)?;
     Ok(diff_trees(store, tree, branch.shelf)?.len())
+}
+
+pub fn say_where_shelved(transaction: &Transaction, paths: &[WPath]) -> Result<String> {
+    let store = transaction.writer();
+    let mut text = String::new();
+    let branches = transaction.state().branches.iter();
+    for branch in branches.filter(|branch| !branch.shelf.is_none()) {
+        let saved = tree_of(store, branch.commit)?;
+        for path in paths {
+            let mut is_shelved = false;
+            for (found, content) in find_matching(store, branch.shelf, path)? {
+                is_shelved |= find_in_tree(store, saved, &found)? != Some(content);
+            }
+
+            if is_shelved {
+                text.push_str(&format!(
+                    "\n{}: {} 브랜치에 보관되어 있습니다. 되살리려면: sm switch {}",
+                    transaction.folder().show(path),
+                    branch.name,
+                    quote_for_shell(branch.name.clone())
+                ));
+            }
+        }
+    }
+
+    Ok(text)
 }
 
 pub fn refuse_during_merge(state: &State, doing: &str) -> Result<()> {

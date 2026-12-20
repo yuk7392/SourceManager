@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::branch::say_where_shelved;
 use super::selection::Selection;
 use super::transaction::{Plan, Transaction};
 use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
@@ -86,8 +87,9 @@ impl Repo {
             return Err(Error::stopped(format!(
                 "저장할 파일을 찾지 못해 멈췄습니다. 저장된 것은 없습니다.{}\n\
                  이름이 맞는지, 제외된 파일이 아닌지 확인하세요. \
-                 설명에 빈칸이 있으면 -m \"첫 저장\"처럼 큰따옴표로 묶으세요.",
-                transaction.folder().list(&unmatched)
+                 설명에 빈칸이 있으면 -m \"첫 저장\"처럼 큰따옴표로 묶으세요.{}",
+                transaction.folder().list(&unmatched),
+                say_where_shelved(&transaction, &unmatched)?
             )));
         }
 

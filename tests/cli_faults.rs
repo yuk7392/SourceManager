@@ -169,3 +169,51 @@ fn update_replaces_the_program_and_tells_both_versions() {
     has(&said.out, &["업데이트했습니다: 0.1.0 → 9.8.7"]);
     assert_eq!(run(&["--version"], &address).out, "sm 9.8.7\n");
 }
+
+#[test]
+fn an_interrupted_command_is_told_at_both_ends() {
+    let project = Project::with_commit("cli-killed-notice");
+    project.ok(&["branch", "other"]);
+    project.write("a.txt", "not saved\n");
+    project.write("b.txt", "new\n");
+    let died = run_failing(
+        &project,
+        ("SM_FAILPOINT", "apply-placed"),
+        &["switch", "other"],
+    );
+    assert_eq!(died.code, 86);
+    project.write("c.txt", "written later\n");
+    let said = project.ok(&["status"]);
+    let notice = "지난 명령이 도중에 끊겼습니다: sm switch (main → other)";
+    assert_eq!(said.matches(notice).count(), 2, "{said}");
+    assert!(
+        said.ends_with("그 명령을 실행하기 전으로 되돌리려면:  sm undo\n"),
+        "{said}"
+    );
+    let said = project.ok(&["undo", "--list"]);
+    let lines: Vec<&str> = said.lines().collect();
+    has(lines[0], &["도중에 끊긴 명령", "sm undo"]);
+    has(lines[1], &["sm switch (main → other)"]);
+}
+
+#[test]
+fn an_interrupted_merge_leaves_one_way() {
+    let project = Project::with_commit("cli-killed-merge");
+    project.ok(&["switch", "-c", "side"]);
+    project.write("a.txt", "side\n");
+    project.ok(&["commit", "-m", "side"]);
+    project.ok(&["switch", "main"]);
+    project.write("a.txt", "main\n");
+    project.ok(&["commit", "-m", "main"]);
+    assert_eq!(project.run(&["merge", "side"]).code, 1);
+    let died = run_failing(
+        &project,
+        ("SM_FAILPOINT", "apply-placed"),
+        &["resolve", "a.txt", "--theirs"],
+    );
+    assert_eq!(died.code, 86);
+    let said = project.ok(&["status"]);
+    has(&said, &["  충돌     a.txt", "sm undo"]);
+    assert!(!said.contains("sm resolve a.txt"), "{said}");
+    assert!(!said.contains("병합을 그만두려면"), "{said}");
+}

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::Repo;
+use super::{Repo, head_commit, tree_of};
 use crate::store::{
     CheckReport, ChunkList, Commit, Id, JournalState, Kind, Object, Op, Ref, RefKind, State, Store,
     Tree, parallel_map,
@@ -28,6 +28,7 @@ pub struct VerifyReport {
     pub commands: usize,
     pub affected: Vec<Affected>,
     pub is_sound: bool,
+    pub is_present_state_lost: bool,
 }
 
 struct Links<'a> {
@@ -44,7 +45,7 @@ impl Repo {
         let mut walk = Walk {
             store: &store,
             commits: HashMap::new(),
-            shelves: HashMap::new(),
+            shelves: HashSet::new(),
             commands: Vec::new(),
             files: Vec::new(),
             affected: Vec::new(),
@@ -57,7 +58,7 @@ impl Repo {
             .values()
             .flatten()
             .map(|commit| commit.tree)
-            .chain(walk.shelves.keys().map(|(_, tree)| *tree));
+            .chain(walk.shelves.iter().map(|(_, tree)| *tree));
         let files = walk.files.iter().map(|(_, _, content)| *content);
         let lost: HashSet<Id> = check
             .damages
@@ -65,10 +66,14 @@ impl Repo {
             .filter(|damage| damage.is_lost)
             .filter_map(|damage| damage.id)
             .collect();
+        let present_tree = self
+            .read()
+            .and_then(|reading| tree_of(&reading.store, head_commit(&reading.state)?));
         let links = Links::check(&store, &lost, trees, files)?;
         walk.name_affected(&links);
         Ok(VerifyReport {
             is_sound: !check.has_losses() && walk.affected.is_empty(),
+            is_present_state_lost: present_tree.is_err(),
             check,
             commits: walk.commits.len(),
             commands: walk.commands.len(),
@@ -80,7 +85,7 @@ impl Repo {
 struct Walk<'a> {
     store: &'a Store,
     commits: HashMap<Id, Option<Commit>>,
-    shelves: HashMap<(String, Id), ()>,
+    shelves: HashSet<(String, Id)>,
     commands: Vec<Id>,
     files: Vec<(Owner, WPath, Ref)>,
     affected: Vec<Affected>,
@@ -151,7 +156,7 @@ impl Walk<'_> {
             }
 
             if !branch.shelf.is_none() {
-                self.shelves.insert((branch.name, branch.shelf), ());
+                self.shelves.insert((branch.name, branch.shelf));
             }
         }
 
@@ -215,7 +220,7 @@ impl Walk<'_> {
             });
         }
 
-        for (branch, tree) in self.shelves.keys() {
+        for (branch, tree) in &self.shelves {
             links.name_files(*tree, &mut |path| {
                 affected.push(Affected {
                     owner: Owner::Shelf {
