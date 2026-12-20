@@ -67,6 +67,7 @@ struct Item {
 struct WantedDir {
     path: WPath,
     differs_in_case: Option<WPath>,
+    gets_files: bool,
 }
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<'a> Held<'a> {
-    pub fn hold(folder: &'a Folder, steps: Vec<Step>) -> Result<Self> {
+    pub fn hold(folder: &'a Folder, steps: Vec<Step>, folder_names: &[WPath]) -> Result<Self> {
         let mut held = Self {
             folder,
             items: Vec::new(),
@@ -111,7 +112,7 @@ impl<'a> Held<'a> {
             log: DirLog::default(),
             shelters: Mutex::default(),
         };
-        held.survey_places(&steps)?;
+        held.survey_places(&steps, folder_names)?;
         let files = hold_files(folder, &steps)?;
         held.items = steps
             .into_iter()
@@ -126,13 +127,18 @@ impl<'a> Held<'a> {
         Ok(held)
     }
 
-    fn survey_places(&mut self, steps: &[Step]) -> Result<()> {
+    pub fn folder_names_before(&self) -> impl Iterator<Item = &WPath> {
+        let dirs = self.wanted_dirs.iter();
+        dirs.filter_map(|wanted| wanted.differs_in_case.as_ref())
+    }
+
+    fn survey_places(&mut self, steps: &[Step], folder_names: &[WPath]) -> Result<()> {
         let added: Vec<&WPath> = steps
             .iter()
             .filter(|step| step.is_addition())
             .map(|step| &step.path)
             .collect();
-        if added.is_empty() {
+        if added.is_empty() && folder_names.is_empty() {
             return Ok(());
         }
 
@@ -198,8 +204,28 @@ impl<'a> Held<'a> {
             .map(|(path, differs_in_case)| WantedDir {
                 path,
                 differs_in_case,
+                gets_files: true,
             })
             .collect();
+        let known: HashSet<Vec<u16>> = seen.iter().map(WPath::fold).collect();
+        for path in folder_names {
+            if known.contains(&path.fold()) {
+                continue;
+            }
+
+            if let Place::Dir(actual) = surroundings.look(path)?
+                && actual.name() != path.name()
+            {
+                self.wanted_dirs.push(WantedDir {
+                    path: path.clone(),
+                    differs_in_case: Some(actual),
+                    gets_files: false,
+                });
+            }
+        }
+
+        self.wanted_dirs
+            .sort_by(|left, right| left.path.cmp(&right.path));
         Ok(())
     }
 
@@ -449,11 +475,16 @@ impl<'a> Held<'a> {
                 match renamed {
                     Ok(()) => {
                         self.log.renamed.push((present, path));
+                        hit(failpoint::DIR_RENAMED);
                         continue;
                     }
                     Err(error) if is_gone(&error) => {}
                     Err(error) => return Err(self.at(&wanted.path)(error)),
                 }
+            }
+
+            if !wanted.gets_files {
+                continue;
             }
 
             match fs::create_dir(&path) {
@@ -488,6 +519,7 @@ impl<'a> Held<'a> {
         while let Some((present, wanted)) = self.log.renamed.pop() {
             win::rename_path(&wanted, &present, false)
                 .map_err(|error| Error::at_path(&wanted, &error))?;
+            hit(failpoint::RESTORING);
         }
 
         self.log

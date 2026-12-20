@@ -443,7 +443,7 @@ fn a_file_that_appears_in_the_way_is_named() {
             }),
         };
         let new_tmp_path = || writer.new_tmp_path();
-        let mut held = Held::hold(&folder, vec![step]).unwrap();
+        let mut held = Held::hold(&folder, vec![step], &[]).unwrap();
         held.prepare(&writer, &new_tmp_path).unwrap();
         place.write(appearing, "mine");
         let failure = held.apply(&writer, &new_tmp_path).unwrap_err();

@@ -220,6 +220,33 @@ pub struct Op {
     pub changes: Vec<FileChange>,
 }
 
+impl FileChange {
+    pub fn of_folder_name(path: WPath) -> Self {
+        Self {
+            path,
+            before: None,
+            after: None,
+        }
+    }
+
+    pub fn is_folder_name(&self) -> bool {
+        self.before.is_none() && self.after.is_none()
+    }
+}
+
+impl Op {
+    pub fn file_changes(&self) -> impl Iterator<Item = &FileChange> + Clone {
+        self.changes
+            .iter()
+            .filter(|change| !change.is_folder_name())
+    }
+
+    pub fn folder_names(&self) -> impl Iterator<Item = &WPath> {
+        let names = self.changes.iter().filter(|change| change.is_folder_name());
+        names.map(|change| &change.path)
+    }
+}
+
 pub trait Object: Sized {
     const KIND: Kind;
     const NAME: &'static str;

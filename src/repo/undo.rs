@@ -130,7 +130,7 @@ pub fn entry_of(store: &Store, id: Id, op: &Op) -> Result<UndoEntry> {
         command: original.command,
         message: original.message,
         time: op.time,
-        files: op.changes.len(),
+        files: op.file_changes().count(),
         is_redo: op.kind == OpKind::Redo,
     })
 }
@@ -169,6 +169,30 @@ fn find_interrupted(transaction: &Transaction, last: Id) -> Result<Reversal> {
     })
 }
 
+fn folder_names_after(store: &Store, op: &Op) -> Result<Vec<WPath>> {
+    let undone: Option<Op> = match op.kind {
+        OpKind::Normal => None,
+        _ => Some(store.read(&op.target)?),
+    };
+    let mut names: HashMap<Vec<u16>, WPath> = HashMap::new();
+    for name in undone.iter().flat_map(Op::folder_names) {
+        names.insert(name.fold(), name.clone());
+    }
+
+    for change in op.file_changes().filter(|change| change.after.is_some()) {
+        let mut dir = change.path.parent();
+        while let Some(inside) = dir {
+            dir = inside.parent();
+            names.insert(inside.fold(), inside);
+        }
+    }
+
+    Ok(op
+        .folder_names()
+        .filter_map(|name| names.remove(&name.fold()))
+        .collect())
+}
+
 fn is_same_content(file: Option<&WorkFile>, value: Option<&FileValue>) -> bool {
     file.and_then(|file| file.content) == value.map(|value| value.content)
 }
@@ -192,7 +216,7 @@ fn reverse(
         .later
         .iter()
         .map(|op| {
-            let befores = op.changes.iter();
+            let befores = op.file_changes();
             befores
                 .map(|change| (&change.path, change.before))
                 .collect()
@@ -200,14 +224,13 @@ fn reverse(
         .collect();
     let stored: HashSet<Ref> = std::iter::once(target)
         .chain(&reversal.later)
-        .flat_map(|op| &op.changes)
+        .flat_map(Op::file_changes)
         .flat_map(|change| [change.before, change.after])
         .flatten()
         .map(|value| value.content)
         .collect();
     let paths: Vec<WPath> = target
-        .changes
-        .iter()
+        .file_changes()
         .map(|change| change.path.clone())
         .collect();
     let listing = transaction.cached_listing();
@@ -216,7 +239,7 @@ fn reverse(
     let mut steps = Vec::new();
     let mut changes = Vec::new();
     let mut edited = Vec::new();
-    for (change, file) in target.changes.iter().zip(files) {
+    for (change, file) in target.file_changes().zip(files) {
         let goal = change.before;
         let is_at_goal = is_same_content(file.as_ref(), goal.as_ref());
         let earlier_befores = || later.iter().filter_map(|befores| befores.get(&change.path));
@@ -264,6 +287,13 @@ fn reverse(
         )));
     }
 
+    let folder_names: Vec<WPath> = target.folder_names().cloned().collect();
+    if was_interrupted {
+        let names = folder_names_after(transaction.writer(), target)?;
+        changes.extend(names.into_iter().map(FileChange::of_folder_name));
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+    }
+
     let entry = entry_of(transaction.writer(), reversal.target_id, target)?;
     let command = match reversal.kind {
         OpKind::Redo => "redo",
@@ -283,7 +313,7 @@ fn reverse(
         changes,
     };
     let files = steps.len();
-    transaction.carry_out(&op, steps, listing)?;
+    transaction.carry_out(op, steps, &folder_names, listing)?;
     Ok(UndoOutcome {
         entry,
         files,

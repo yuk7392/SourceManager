@@ -256,7 +256,7 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
         let number = number.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tmp.join(format!("clone-{number}"))
     };
-    let mut held = Held::hold(&folder, steps)?;
+    let mut held = Held::hold(&folder, steps, &[])?;
     held.prepare(store, &new_tmp_path)?;
     held.apply(store, &new_tmp_path)
         .map_err(|failure| failure.error)?;

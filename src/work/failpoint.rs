@@ -1,6 +1,7 @@
 pub const PREPARE: &str = "apply-prepare";
 pub const REMOVED: &str = "apply-removed";
 pub const DIR_REMOVED: &str = "apply-dir-removed";
+pub const DIR_RENAMED: &str = "apply-dir-renamed";
 pub const REPLACING: &str = "apply-replacing";
 pub const PLACED: &str = "apply-placed";
 pub const APPLIED: &str = "apply-done";
@@ -31,6 +32,7 @@ pub fn names() -> &'static [&'static str] {
         PREPARE,
         REMOVED,
         DIR_REMOVED,
+        DIR_RENAMED,
         REPLACING,
         PLACED,
         APPLIED,

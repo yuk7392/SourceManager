@@ -48,7 +48,9 @@ fn edit_in_place(place: &Place, path: &WPath, dice: &mut Dice) {
     file.set_times(times).unwrap();
 }
 
-fn change_case(place: &Place, path: &WPath) {
+fn change_case(place: &Place, path: &WPath, dice: &mut Dice) {
+    let dir = path.parent().filter(|dir| !dir.is_root());
+    let path = &dir.filter(|_| dice.below(2) == 0).unwrap_or(path.clone());
     let name = String::from_utf8(path.name().to_vec()).unwrap();
     let swapped = if name.chars().any(|letter| letter.is_ascii_lowercase()) {
         name.to_uppercase()
@@ -84,7 +86,7 @@ fn disturb(place: &Place, dice: &mut Dice, with_links: bool) {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::rename(source, target).unwrap();
         }
-        6 => change_case(place, &path),
+        6 => change_case(place, &path, dice),
         7 | 8 if is_free => {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::hard_link(source, target).unwrap();

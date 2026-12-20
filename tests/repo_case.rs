@@ -3,6 +3,7 @@ mod repo_support;
 use std::fs;
 
 use repo_support::*;
+use sourcemanager::repo::Repo;
 
 fn rename(place: &Place, from: &str, to: &str) {
     let between = place.path("between");
@@ -113,4 +114,51 @@ fn a_new_file_keeps_the_name_of_its_folder() {
     repo.restore(&[wpath("")], None).unwrap();
     assert_eq!(place.status(), Vec::<String>::new());
     assert_eq!(place.read("Dir/only.log"), "ignored");
+}
+
+#[test]
+fn a_folder_of_ignored_files_gets_its_name_back() {
+    type Command = fn(&Repo);
+    let commands: [(&str, Command); 3] = [
+        ("switch", |repo| drop(repo.switch("b", false).unwrap())),
+        ("merge", |repo| drop(repo.merge("b", None).unwrap())),
+        ("restore", |repo| {
+            drop(repo.restore(&[wpath("sub")], Some("b")).unwrap());
+        }),
+    ];
+    for (name, command) in commands {
+        let place = Place::new("case-ignored");
+        place.write(".gitignore", "*.log\n");
+        place.commit("1");
+        place.repo().switch_to_new("b").unwrap();
+        place.write("sub/deep/x", "x");
+        place.commit("2");
+        place.repo().switch("main", false).unwrap();
+        place.write("SUB/k.log", "ignored");
+        place.write("SUB/Deep/k.log", "ignored");
+
+        let repo = place.repo();
+        let before = place.picture();
+        command(&repo);
+        let after = place.picture();
+        assert!(after.files.contains_key(&wpath("sub/deep/k.log")), "{name}");
+        for round in 0..3 {
+            assert_eq!(repo.undo_list(1).unwrap()[0].files, 1, "{name}");
+            assert_eq!(repo.undo(false).unwrap().files, 1, "{name}");
+            assert_same(&place.picture(), &before, &format!("{name} undo {round}"));
+            assert_eq!(repo.redo_list(1).unwrap()[0].files, 1, "{name}");
+            repo.redo(false).unwrap();
+            assert_same(&place.picture(), &after, &format!("{name} redo {round}"));
+        }
+
+        place.write("sub/mine", "new");
+        repo.undo(false).unwrap();
+        assert_eq!(place.status(), ["+SUB/mine"], "{name}");
+        repo.redo(false).unwrap();
+        place.delete("sub/mine");
+        place.delete("sub/deep/x");
+        assert_eq!(repo.undo(false).unwrap().files, 0, "{name}");
+        assert_same(&place.picture(), &before, &format!("{name} names only"));
+        place.assert_sound();
+    }
 }

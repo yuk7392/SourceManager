@@ -33,9 +33,12 @@ fn set_up(place: &Place, command: &str) {
     fs::remove_dir_all(place.path("only")).unwrap();
     place.write("only/b/1", "b1");
     place.write("only/b/2", "b2");
+    place.write("case/inner/b", "b");
     place.commit("b");
     place.repo().switch("main", false).unwrap();
     place.write("only/kept.log", "ignored");
+    place.write("CASE/kept.log", "ignored");
+    place.write("CASE/Inner/kept.log", "ignored");
     if matches!(command, "merge" | "resolve") {
         place.write("a.txt", "하나\n둘 main\n셋\n");
         place.commit("main");

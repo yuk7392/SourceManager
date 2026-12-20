@@ -212,24 +212,27 @@ impl Transaction {
             redo_below: Id::NONE,
             changes: changes_of(&plan.steps),
         };
-        self.carry_out(&op, plan.steps, plan.listing)
+        self.carry_out(op, plan.steps, &[], plan.listing)
     }
 
     pub(super) fn carry_out(
         mut self,
-        op: &Op,
+        mut op: Op,
         mut steps: Vec<Step>,
+        folder_names: &[WPath],
         listing: Option<Listing>,
     ) -> Result<Id> {
         steps.sort_by(|left, right| left.path.cmp(&right.path));
         let mut placed = Vec::new();
-        let op_id = if steps.is_empty() && self.interrupted().is_none() {
-            let op_id = self.writer.put(op)?;
+        let changes_folder = !steps.is_empty() || !folder_names.is_empty();
+        let op_id = if !changes_folder && self.interrupted().is_none() {
+            let op_id = self.writer.put(&op)?;
             self.writer.publish(&op_id).map_err(explain_unsettled)?;
             op_id
         } else {
-            let mut held = Held::hold(&self.folder, steps)?;
-            let op_id = self.writer.put(op)?;
+            let mut held = Held::hold(&self.folder, steps, folder_names)?;
+            note_folder_names(&mut op, held.folder_names_before());
+            let op_id = self.writer.put(&op)?;
             self.writer.write_journal(&op_id)?;
             let prepared = held.prepare(&self.writer, &|| self.writer.new_tmp_path());
             if let Err(error) = prepared {
@@ -260,7 +263,7 @@ impl Transaction {
             op_id
         };
 
-        self.save_cache(op, listing, placed);
+        self.save_cache(&op, listing, placed);
         self.writer.finish();
         Ok(op_id)
     }
@@ -287,6 +290,14 @@ impl Transaction {
             self.writer.save_cache(&bytes);
         }
     }
+}
+
+fn note_folder_names<'a>(op: &mut Op, names: impl Iterator<Item = &'a WPath>) {
+    let mut known: HashSet<Vec<u16>> = op.folder_names().map(WPath::fold).collect();
+    let new = names.filter(|name| known.insert(name.fold()));
+    op.changes
+        .extend(new.cloned().map(FileChange::of_folder_name));
+    op.changes.sort_by(|left, right| left.path.cmp(&right.path));
 }
 
 fn give_up(writer: &mut Writer, error: Error, is_restored: bool) -> Error {
