@@ -9,10 +9,10 @@ use std::time::Duration;
 use super::background::Background;
 use super::folder::{Folder, KEPT_ATTRIBUTES, is_reserved_name};
 use super::listing::Stat;
-use super::read::{HELD_BY_OTHERS, Unreadable, is_gone, is_held_by_others};
+use super::read::{Unreadable, is_gone, is_held_by_others};
 use crate::store::thread_count_within;
 use crate::text::ignore::{IgnoreSet, Verdict};
-use crate::win::{self, DirBuffer, DirEntry};
+use crate::win::{self, DirBuffer, DirEntry, HELD_BY_OTHERS};
 use crate::wpath::{self, WPath};
 use crate::{Error, Result};
 

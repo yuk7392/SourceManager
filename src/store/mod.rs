@@ -25,8 +25,8 @@ pub use layout::ProjectId;
 pub use message::internal;
 pub use mirror::Mirror;
 pub use object::{
-    Branch, ChunkList, Commit, Conflict, FileChange, FileValue, Id, Kind, Merge, Object, Op,
-    OpKind, Ref, RefKind, State, Timestamp, Tree, TreeEntry,
+    Branch, ChunkList, Commit, Conflict, FileChange, FileValue, Id, KEPT_ATTRIBUTES, Kind, Merge,
+    Object, Op, OpKind, Ref, RefKind, State, Timestamp, Tree, TreeEntry,
 };
 pub use record::Position;
 pub use writer::{Locked, Writer};

@@ -153,13 +153,7 @@ pub fn is_missing(error: &io::Error) -> bool {
 }
 
 pub fn retry<T>(attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const HELD_BRIEFLY: [i32; 4] = [
-        win::ERROR_ACCESS_DENIED,
-        win::ERROR_SHARING_VIOLATION,
-        win::ERROR_LOCK_VIOLATION,
-        win::ERROR_DELETE_PENDING,
-    ];
-    win::retry_on(&HELD_BRIEFLY, Duration::from_millis(700), attempt)
+    win::retry_on(&win::HELD_BY_OTHERS, Duration::from_millis(700), attempt)
 }
 
 pub fn create_dir(path: &Path) -> Result<()> {

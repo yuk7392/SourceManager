@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use crate::store::KEPT_ATTRIBUTES;
 use crate::win;
 use crate::wpath::WPath;
 use crate::{Error, Result};
-
-pub const KEPT_ATTRIBUTES: u32 =
-    win::ATTRIBUTE_READONLY | win::ATTRIBUTE_HIDDEN | win::ATTRIBUTE_SYSTEM;
 
 const UNIX_EPOCH_FILE_TIME: i64 = 116_444_736_000_000_000;
 const CLOCK_TICK_MARGIN: i64 = 1_000_000;

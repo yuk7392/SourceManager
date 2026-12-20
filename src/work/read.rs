@@ -6,20 +6,13 @@ use std::time::Duration;
 use super::folder::{Folder, KEPT_ATTRIBUTES, now};
 use super::listing::{Stat, WorkFile};
 use crate::store::Ref;
-use crate::win::{self, FileInfo};
+use crate::win::{self, FileInfo, HELD_BY_OTHERS};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
 const ATTEMPTS: usize = 10;
 pub const PATIENCE: Duration = Duration::from_millis(300);
 const READ_AT_ONCE: u64 = 4 * 1024 * 1024;
-
-pub const HELD_BY_OTHERS: [i32; 4] = [
-    win::ERROR_ACCESS_DENIED,
-    win::ERROR_SHARING_VIOLATION,
-    win::ERROR_LOCK_VIOLATION,
-    win::ERROR_DELETE_PENDING,
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {

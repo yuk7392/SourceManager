@@ -14,12 +14,11 @@ use super::failpoint;
 use super::folder::{Folder, KEPT_ATTRIBUTES, now};
 use super::listing::WorkFile;
 use super::read::{
-    Digested, HELD_BY_OTHERS, describe, digest_file, is_gone, is_held_by_others, open_shared,
-    stat_of,
+    Digested, describe, digest_file, is_gone, is_held_by_others, open_shared, stat_of,
 };
 use crate::store::failpoint::hit;
 use crate::store::{FileValue, Store, compute_ref, internal, parallel_map, parallel_map_within};
-use crate::win;
+use crate::win::{self, HELD_BY_OTHERS};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 

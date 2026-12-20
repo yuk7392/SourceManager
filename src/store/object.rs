@@ -8,7 +8,7 @@ use crate::wpath::{self, WPath};
 use crate::{Error, Result, win};
 
 const CHUNK_LIMIT: u32 = MAX_CHUNK as u32;
-const KEPT_ATTRIBUTES: u32 =
+pub const KEPT_ATTRIBUTES: u32 =
     win::ATTRIBUTE_READONLY | win::ATTRIBUTE_HIDDEN | win::ATTRIBUTE_SYSTEM;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
