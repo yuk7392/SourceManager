@@ -566,3 +566,43 @@ fn a_killed_clone_is_whole_or_not_a_project() {
 
     assert!(deaths > 15 && whole > 5, "{deaths} {whole}");
 }
+
+#[test]
+fn what_a_kill_leaves_is_closed_to_others_and_cleared() {
+    const OTHERS: &str = "01020000000000052000000021020000";
+    let place = Place::new("killed-shelter");
+    let_others_read(&place.root);
+    place.write("secret/a", "1");
+    place.commit("1");
+    place.repo().create_branch("b", None).unwrap();
+    place.write("secret/key", "SECRET");
+    place.write("secret/deep/er/key", "SECRET");
+    place.commit("2");
+    set_attributes(&place.path("secret/key"), 1);
+    set_attributes(&place.path("secret/deep/er/key"), 3);
+    keep_to_oneself(&place.path("secret"));
+    assert!(access_of(&place.root).contains(OTHERS));
+    let before = place.picture();
+    place.repo().switch("b", false).unwrap();
+    assert!(!place.exists("secret/key"));
+
+    let end = run_child(&place, "undo", &[("SM_FAILPOINT", "apply-replacing")]);
+    assert_eq!(end, End::Died);
+    let tmp = place.root.join(".sm").join("tmp");
+    let left = files_in(&tmp);
+    let is_secret = |path: &&std::path::PathBuf| fs::read(path).unwrap() == b"SECRET";
+    assert_eq!(left.iter().filter(is_secret).count(), 2, "{left:?}");
+    for path in left.iter().filter(is_secret) {
+        assert!(!access_of(path).contains(OTHERS), "{path:?}");
+        for dir in path.ancestors().skip(1).take_while(|dir| *dir != tmp) {
+            assert!(!access_of(dir).contains(OTHERS), "{dir:?}");
+        }
+    }
+
+    assert!(place.try_commit("안 됨").is_err());
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    place.repo().undo(false).unwrap();
+    place.repo().undo(false).unwrap();
+    assert_same(&place.picture(), &before, "undone");
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+}
