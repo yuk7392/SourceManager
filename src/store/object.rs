@@ -232,6 +232,10 @@ impl FileChange {
     pub fn is_folder_name(&self) -> bool {
         self.before.is_none() && self.after.is_none()
     }
+
+    pub fn place_in_op(&self) -> (&WPath, bool) {
+        (&self.path, !self.is_folder_name())
+    }
 }
 
 impl Op {
@@ -705,7 +709,9 @@ impl Object for Op {
                 })
             })?,
         };
-        let is_valid = is_ascending(op.changes.iter().map(|change| change.path.as_bytes()));
+        let is_valid = op
+            .changes
+            .is_sorted_by(|left, right| left.place_in_op() < right.place_in_op());
         is_valid.then_some(op)
     }
 

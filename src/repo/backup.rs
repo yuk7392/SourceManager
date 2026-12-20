@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use super::status::unsaved_changes;
 use super::{Reading, Repo, STORE_DIR, head_commit, real_path, timestamp, tree_of};
 use crate::store::{CheckReport, FileValue, Id, Op, OpKind, Store, Writer};
-use crate::work::{Folder, Held, Listing, Step, WorkFile, list_files, pack_cache};
+use crate::work::{Folder, FolderGoals, Held, Listing, Step, WorkFile, list_files, pack_cache};
 use crate::wpath::WPath;
 use crate::{Error, Result, win};
 
@@ -273,7 +273,7 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
         let number = number.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tmp.join(format!("clone-{number}"))
     };
-    let mut held = Held::hold(&folder, steps, &[])?;
+    let mut held = Held::hold(&folder, steps, &FolderGoals::default())?;
     held.prepare(store, &new_tmp_path)?;
     held.apply(store, &new_tmp_path)
         .map_err(|failure| failure.error)?;

@@ -109,6 +109,47 @@ impl<'a> Surroundings<'a> {
         Ok(entry.map(|entry| (stat_in(entry), entry.attributes & KEPT_ATTRIBUTES)))
     }
 
+    pub fn dirs_from(&mut self, top: &WPath) -> Result<Vec<WPath>> {
+        let mut dirs = vec![top.clone()];
+        let mut next = 0;
+        while let Some(dir) = dirs.get(next).cloned() {
+            next += 1;
+            for entry in self.names(&dir)?.values().flatten() {
+                if entry.is_dir() && !is_link(entry.attributes, entry.reparse_tag) {
+                    dirs.extend(dir.join(&entry.name));
+                }
+            }
+        }
+
+        Ok(dirs)
+    }
+
+    pub fn keep_without_files(&mut self, dirs: &mut BTreeSet<WPath>) -> Result<()> {
+        let mut without = BTreeSet::new();
+        for dir in std::mem::take(dirs) {
+            if !has_file(self.names(&dir)?) {
+                without.insert(dir);
+            }
+        }
+
+        if without.is_empty() {
+            return Ok(());
+        }
+
+        for (dir, names) in &self.listed {
+            if has_file(names) {
+                let mut dir = Some(dir.clone());
+                while let Some(inside) = dir {
+                    dir = inside.parent();
+                    without.remove(&inside);
+                }
+            }
+        }
+
+        *dirs = without;
+        Ok(())
+    }
+
     pub fn files_inside(&mut self, dir: &WPath) -> Result<Vec<WPath>> {
         let mut files = Vec::new();
         let mut waiting = vec![dir.clone()];
@@ -128,6 +169,11 @@ impl<'a> Surroundings<'a> {
         files.sort();
         Ok(files)
     }
+}
+
+fn has_file(names: &Names) -> bool {
+    let mut entries = names.values().flatten();
+    entries.any(|entry| !entry.is_dir() || is_link(entry.attributes, entry.reparse_tag))
 }
 
 fn list(folder: &Folder, dir: &WPath) -> Result<Option<Names>> {

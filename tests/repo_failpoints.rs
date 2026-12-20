@@ -34,11 +34,17 @@ fn set_up(place: &Place, command: &str) {
     place.write("only/b/1", "b1");
     place.write("only/b/2", "b2");
     place.write("case/inner/b", "b");
+    place.write("bare/in/x", "b");
+    place.write("plate", "b");
+    place.write("new/from/b", "b");
     place.commit("b");
     place.repo().switch("main", false).unwrap();
     place.write("only/kept.log", "ignored");
     place.write("CASE/kept.log", "ignored");
     place.write("CASE/Inner/kept.log", "ignored");
+    for dir in ["bare/in", "bare/other", "plate/a/b", "only/on/hollow"] {
+        fs::create_dir_all(place.path(dir)).unwrap();
+    }
     if matches!(command, "merge" | "resolve") {
         place.write("a.txt", "하나\n둘 main\n셋\n");
         place.commit("main");
@@ -391,7 +397,7 @@ fn a_drive_that_fails_leaves_a_whole_state() {
             };
             if text.contains("확인하지 못했습니다") {
                 unsettled += 1;
-                assert_same_files(&snapshot(&place.root), &after.files, &when);
+                assert_same_files(&place.picture().files, &after.files, &when);
                 if is_published {
                     after.state = place.state();
                 }

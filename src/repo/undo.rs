@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use super::transaction::{Tops, Transaction};
+use super::transaction::{Folders, Tops, Transaction};
 use super::{Reading, Repo, timestamp};
 use crate::store::{FileChange, FileValue, Id, Op, OpKind, Ref, Store, Timestamp, Writer};
-use crate::work::{Step, WorkFile};
+use crate::work::{FolderGoals, Step, WorkFile};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -169,28 +169,68 @@ fn find_interrupted(transaction: &Transaction, last: Id) -> Result<Reversal> {
     })
 }
 
-fn folder_names_after(store: &Store, op: &Op) -> Result<Vec<WPath>> {
-    let undone: Option<Op> = match op.kind {
-        OpKind::Normal => None,
-        _ => Some(store.read(&op.target)?),
-    };
-    let mut names: HashMap<Vec<u16>, WPath> = HashMap::new();
-    for name in undone.iter().flat_map(Op::folder_names) {
-        names.insert(name.fold(), name.clone());
-    }
-
-    for change in op.file_changes().filter(|change| change.after.is_some()) {
-        let mut dir = change.path.parent();
+fn dirs_around<'a>(changes: impl Iterator<Item = &'a FileChange>) -> HashMap<Vec<u16>, WPath> {
+    let mut dirs = HashMap::new();
+    for change in changes {
+        let mut dir = change.path.parent().filter(|dir| !dir.is_root());
         while let Some(inside) = dir {
-            dir = inside.parent();
-            names.insert(inside.fold(), inside);
+            dir = inside.parent().filter(|dir| !dir.is_root());
+            if dirs.insert(inside.fold(), inside).is_some() {
+                break;
+            }
         }
     }
 
-    Ok(op
-        .folder_names()
-        .filter_map(|name| names.remove(&name.fold()))
-        .collect())
+    dirs
+}
+
+fn folders_before(
+    store: &Store,
+    target: &Op,
+    was_interrupted: bool,
+) -> Result<(Folders, Vec<WPath>)> {
+    let undone: Option<Op> = match target.kind {
+        OpKind::Normal => None,
+        _ => Some(store.read(&target.target)?),
+    };
+    let ensured: Vec<&WPath> = undone.iter().flat_map(Op::folder_names).collect();
+    let present: Vec<WPath> = target.folder_names().cloned().collect();
+    let mut settled: HashSet<Vec<u16>> = present.iter().map(WPath::fold).collect();
+    let mut absent: Vec<WPath> = ensured
+        .iter()
+        .filter(|name| !settled.contains(&name.fold()))
+        .map(|&name| name.clone())
+        .collect();
+    let mut after = Vec::new();
+    if was_interrupted {
+        let mut filled = dirs_around(
+            target
+                .file_changes()
+                .filter(|change| change.after.is_some()),
+        );
+        let added = target
+            .file_changes()
+            .filter(|change| change.before.is_none());
+        absent.extend(dirs_around(added).into_values());
+        let mut names: HashMap<Vec<u16>, WPath> = ensured
+            .iter()
+            .map(|name| (name.fold(), (*name).clone()))
+            .collect();
+        for name in settled.iter().chain(names.clone().keys()) {
+            if let Some(path) = filled.remove(name) {
+                names.insert(name.clone(), path);
+            }
+        }
+
+        after = names.into_values().collect();
+        settled.extend(ensured.iter().map(|name| name.fold()));
+        settled.extend(dirs_around(target.file_changes()).into_keys());
+    } else {
+        settled.clear();
+    }
+
+    let goals = FolderGoals { present, absent };
+    Ok((Folders { goals, settled }, after))
 }
 
 fn is_same_content(file: Option<&WorkFile>, value: Option<&FileValue>) -> bool {
@@ -287,13 +327,8 @@ fn reverse(
         )));
     }
 
-    let folder_names: Vec<WPath> = target.folder_names().cloned().collect();
-    if was_interrupted {
-        let names = folder_names_after(transaction.writer(), target)?;
-        changes.extend(names.into_iter().map(FileChange::of_folder_name));
-        changes.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-
+    let (folders, names) = folders_before(transaction.writer(), target, was_interrupted)?;
+    changes.extend(names.into_iter().map(FileChange::of_folder_name));
     let entry = entry_of(transaction.writer(), reversal.target_id, target)?;
     let command = match reversal.kind {
         OpKind::Redo => "redo",
@@ -313,7 +348,7 @@ fn reverse(
         changes,
     };
     let files = steps.len();
-    transaction.carry_out(op, steps, &folder_names, listing)?;
+    transaction.carry_out(op, steps, &folders, listing)?;
     Ok(UndoOutcome {
         entry,
         files,

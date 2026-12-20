@@ -3,7 +3,7 @@
 #[path = "../temporary/mod.rs"]
 mod temporary;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -89,8 +89,11 @@ impl Place {
     }
 
     pub fn picture(&self) -> Picture {
+        let mut files = snapshot(&self.root);
+        let empty = empty_dirs(&self.root).into_iter();
+        files.extend(empty.map(|dir| (dir, (Vec::new(), ATTRIBUTE_DIRECTORY))));
         Picture {
-            files: snapshot(&self.root),
+            files,
             state: self.state(),
         }
     }
@@ -106,6 +109,8 @@ impl Place {
     }
 }
 
+const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
 pub type Files = BTreeMap<WPath, (Vec<u8>, u32)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +122,29 @@ pub struct Picture {
 pub fn assert_same(actual: &Picture, expected: &Picture, when: &str) {
     assert_eq!(actual.state, expected.state, "{when}");
     assert_same_files(&actual.files, &expected.files, when);
+}
+
+pub fn empty_dirs(root: &Path) -> BTreeSet<WPath> {
+    let mut empty = BTreeSet::new();
+    let mut waiting = vec![(WPath::root(), root.to_path_buf())];
+    while let Some((dir, full_path)) = waiting.pop() {
+        let mut is_empty = true;
+        for item in fs::read_dir(full_path).unwrap() {
+            let item = item.unwrap();
+            is_empty = false;
+            let units: Vec<u16> = item.file_name().encode_wide().collect();
+            let path = dir.join(&wpath::from_wide(&units)).unwrap();
+            if path != wpath(".sm") && item.file_type().unwrap().is_dir() {
+                waiting.push((path, item.path()));
+            }
+        }
+
+        if is_empty {
+            empty.insert(dir);
+        }
+    }
+
+    empty
 }
 
 pub fn assert_same_files(actual: &Files, expected: &Files, when: &str) {

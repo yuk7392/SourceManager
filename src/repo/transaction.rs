@@ -6,8 +6,8 @@ use crate::store::{
     FileChange, FileValue, Id, JournalState, Op, OpKind, Ref, State, Store, Writer, parallel_map,
 };
 use crate::work::{
-    Folder, Held, Listing, Opened, Step, Surroundings, Survey, Surveying, Unreadable, WorkFile,
-    load_cache, pack_cache, read_stable,
+    Folder, FolderGoals, Held, Listing, Opened, Step, Surroundings, Survey, Surveying, Unreadable,
+    WorkFile, load_cache, pack_cache, read_stable,
 };
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
@@ -18,6 +18,12 @@ pub struct Plan {
     pub state: State,
     pub steps: Vec<Step>,
     pub listing: Option<Listing>,
+}
+
+#[derive(Default)]
+pub struct Folders {
+    pub goals: FolderGoals,
+    pub settled: HashSet<Vec<u16>>,
 }
 
 pub struct Transaction {
@@ -221,19 +227,19 @@ impl Transaction {
             redo_below: Id::NONE,
             changes: changes_of(&plan.steps),
         };
-        self.carry_out(op, plan.steps, &[], plan.listing)
+        self.carry_out(op, plan.steps, &Folders::default(), plan.listing)
     }
 
     pub(super) fn carry_out(
         mut self,
         mut op: Op,
         mut steps: Vec<Step>,
-        folder_names: &[WPath],
+        folders: &Folders,
         listing: Option<Listing>,
     ) -> Result<Id> {
         steps.sort_by(|left, right| left.path.cmp(&right.path));
         let folder = &self.folder;
-        let changes_folder = !steps.is_empty() || !folder_names.is_empty();
+        let changes_folder = !steps.is_empty() || !folders.goals.is_empty();
         let (op_id, cache) = if !changes_folder && self.interrupted().is_none() {
             let op_id = self.writer.put(&op)?;
             let published = self.writer.publish_during(&op_id, |writer| {
@@ -241,8 +247,8 @@ impl Transaction {
             });
             (op_id, published.map_err(explain_unsettled)?)
         } else {
-            let mut held = Held::hold(folder, steps, folder_names)?;
-            note_folder_names(&mut op, held.folder_names_before());
+            let mut held = Held::hold(folder, steps, &folders.goals)?;
+            note_folder_names(&mut op, held.dirs_before(), &folders.settled);
             let op_id = self.writer.put(&op)?;
             self.writer.write_journal(&op_id)?;
             let prepared = held.prepare(&self.writer, &|| self.writer.new_tmp_path());
@@ -302,16 +308,20 @@ fn cache_after(
     Some(pack_cache(folder, writer.project(), &listing))
 }
 
-fn note_folder_names<'a>(op: &mut Op, names: impl Iterator<Item = &'a WPath>) {
+fn note_folder_names<'a>(
+    op: &mut Op,
+    names: impl Iterator<Item = &'a WPath>,
+    settled: &HashSet<Vec<u16>>,
+) {
     let mut known: HashSet<Vec<u16>> = op.folder_names().map(WPath::fold).collect();
-    let files: HashSet<WPath> = op
-        .file_changes()
-        .map(|change| change.path.clone())
-        .collect();
-    let new = names.filter(|name| !files.contains(name) && known.insert(name.fold()));
+    let new = names.filter(|name| {
+        let folded = name.fold();
+        !settled.contains(&folded) && known.insert(folded)
+    });
     op.changes
         .extend(new.cloned().map(FileChange::of_folder_name));
-    op.changes.sort_by(|left, right| left.path.cmp(&right.path));
+    op.changes
+        .sort_by(|left, right| left.place_in_op().cmp(&right.place_in_op()));
 }
 
 fn give_up(writer: &mut Writer, error: Error, is_restored: bool) -> Error {

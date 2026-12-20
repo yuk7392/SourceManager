@@ -68,7 +68,18 @@ struct Item {
 struct WantedDir {
     path: WPath,
     differs_in_case: Option<WPath>,
-    gets_files: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FolderGoals {
+    pub present: Vec<WPath>,
+    pub absent: Vec<WPath>,
+}
+
+impl FolderGoals {
+    pub fn is_empty(&self) -> bool {
+        self.present.is_empty() && self.absent.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +94,9 @@ pub struct Held<'a> {
     items: Vec<Item>,
     wanted_dirs: Vec<WantedDir>,
     empty_dirs_in_the_way: Vec<WPath>,
+    kept_dirs: HashSet<Vec<u16>>,
+    unwanted_dirs: Vec<WPath>,
+    dirs_before: BTreeSet<WPath>,
     log: DirLog,
     shelters: Mutex<Vec<Shelters<'a>>>,
 }
@@ -104,16 +118,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<'a> Held<'a> {
-    pub fn hold(folder: &'a Folder, steps: Vec<Step>, folder_names: &[WPath]) -> Result<Self> {
+    pub fn hold(folder: &'a Folder, steps: Vec<Step>, goals: &FolderGoals) -> Result<Self> {
         let mut held = Self {
             folder,
             items: Vec::new(),
             wanted_dirs: Vec::new(),
             empty_dirs_in_the_way: Vec::new(),
+            kept_dirs: HashSet::new(),
+            unwanted_dirs: Vec::new(),
+            dirs_before: BTreeSet::new(),
             log: DirLog::default(),
             shelters: Mutex::default(),
         };
-        held.survey_places(&steps, folder_names)?;
+        held.survey_places(&steps, goals)?;
         let files = hold_files(folder, &steps)?;
         held.items = steps
             .into_iter()
@@ -128,18 +145,17 @@ impl<'a> Held<'a> {
         Ok(held)
     }
 
-    pub fn folder_names_before(&self) -> impl Iterator<Item = &WPath> {
-        let dirs = self.wanted_dirs.iter();
-        dirs.filter_map(|wanted| wanted.differs_in_case.as_ref())
+    pub fn dirs_before(&self) -> impl Iterator<Item = &WPath> {
+        self.dirs_before.iter()
     }
 
-    fn survey_places(&mut self, steps: &[Step], folder_names: &[WPath]) -> Result<()> {
+    fn survey_places(&mut self, steps: &[Step], goals: &FolderGoals) -> Result<()> {
         let added: Vec<&WPath> = steps
             .iter()
             .filter(|step| step.is_addition())
             .map(|step| &step.path)
             .collect();
-        if added.is_empty() && folder_names.is_empty() {
+        if added.is_empty() && goals.is_empty() {
             return Ok(());
         }
 
@@ -153,6 +169,7 @@ impl<'a> Held<'a> {
         let mut seen = HashSet::new();
         let mut wanted = BTreeMap::new();
         let mut blocked = BTreeSet::new();
+        let mut present = BTreeSet::new();
         for path in added {
             let mut dir = path.parent();
             while let Some(inside) = dir.filter(|dir| !dir.is_root()) {
@@ -162,8 +179,14 @@ impl<'a> Held<'a> {
 
                 dir = inside.parent();
                 let differs_in_case = match surroundings.look(&inside)? {
-                    Place::Dir(actual) if actual == inside => continue,
-                    Place::Dir(actual) => Some(actual),
+                    Place::Dir(actual) if actual == inside => {
+                        present.insert(actual);
+                        continue;
+                    }
+                    Place::Dir(actual) => {
+                        self.dirs_before.insert(actual.clone());
+                        Some(actual)
+                    }
                     Place::Free => None,
                     Place::File(actual) | Place::Behind(actual) if is_leaving(&actual) => None,
                     Place::File(actual) | Place::Behind(actual) | Place::Link(actual) => {
@@ -186,6 +209,7 @@ impl<'a> Held<'a> {
                     let known = blocked.len();
                     blocked.extend(staying);
                     if blocked.len() == known {
+                        present.extend(surroundings.dirs_from(&actual)?);
                         self.empty_dirs_in_the_way.push(actual);
                     }
                 }
@@ -205,28 +229,85 @@ impl<'a> Held<'a> {
             .map(|(path, differs_in_case)| WantedDir {
                 path,
                 differs_in_case,
-                gets_files: true,
             })
             .collect();
-        let known: HashSet<Vec<u16>> = seen.iter().map(WPath::fold).collect();
-        for path in folder_names {
-            if known.contains(&path.fold()) {
-                continue;
+        if !goals.is_empty() {
+            let mut known: HashSet<Vec<u16>> = seen.iter().map(WPath::fold).collect();
+            for path in &goals.present {
+                self.want_dir(
+                    path,
+                    &mut surroundings,
+                    &is_leaving,
+                    &mut known,
+                    &mut present,
+                )?;
             }
 
-            if let Place::Dir(actual) = surroundings.look(path)?
-                && actual.name() != path.name()
-            {
+            for path in &goals.absent {
+                if let Place::Dir(actual) = surroundings.look(path)? {
+                    present.insert(actual.clone());
+                    self.unwanted_dirs.push(actual);
+                }
+            }
+
+            self.wanted_dirs
+                .sort_by(|left, right| left.path.cmp(&right.path));
+        }
+
+        surroundings.keep_without_files(&mut present)?;
+        self.dirs_before.append(&mut present);
+        Ok(())
+    }
+
+    fn want_dir(
+        &mut self,
+        path: &WPath,
+        surroundings: &mut Surroundings,
+        is_leaving: &impl Fn(&WPath) -> bool,
+        known: &mut HashSet<Vec<u16>>,
+        present: &mut BTreeSet<WPath>,
+    ) -> Result<()> {
+        self.kept_dirs.insert(path.fold());
+        let place = surroundings.look(path)?;
+        if let Place::Dir(actual) = place {
+            if actual.name() != path.name() && known.insert(path.fold()) {
                 self.wanted_dirs.push(WantedDir {
                     path: path.clone(),
-                    differs_in_case: Some(actual),
-                    gets_files: false,
+                    differs_in_case: Some(actual.clone()),
                 });
+            }
+
+            self.dirs_before.insert(actual);
+            return Ok(());
+        }
+
+        let mut dir = Some(path.clone());
+        while let Some(inside) = dir.filter(|dir| !dir.is_root()) {
+            if known.contains(&inside.fold()) {
+                break;
+            }
+
+            dir = inside.parent();
+            match surroundings.look(&inside)? {
+                Place::Dir(actual) => {
+                    self.kept_dirs.insert(actual.fold());
+                    present.insert(actual);
+                }
+                Place::File(actual) | Place::Behind(actual) | Place::Link(actual)
+                    if !is_leaving(&actual) =>
+                {
+                    break;
+                }
+                _ => {
+                    known.insert(inside.fold());
+                    self.wanted_dirs.push(WantedDir {
+                        path: inside,
+                        differs_in_case: None,
+                    });
+                }
             }
         }
 
-        self.wanted_dirs
-            .sort_by(|left, right| left.path.cmp(&right.path));
         Ok(())
     }
 
@@ -411,9 +492,16 @@ impl<'a> Held<'a> {
             }
         }
 
+        for dir in &self.unwanted_dirs {
+            let depth = dir.components().count();
+            by_depth.entry(depth).or_default().insert(dir.clone());
+        }
+
+        let is_kept =
+            |dir: &WPath| !self.kept_dirs.is_empty() && self.kept_dirs.contains(&dir.fold());
         while let Some((depth, dirs)) = by_depth.pop_last() {
             for dir in dirs.into_iter().filter(|dir| !dir.is_root()) {
-                if needed.contains(&dir) {
+                if needed.contains(&dir) || is_kept(&dir) {
                     continue;
                 }
 
@@ -453,7 +541,10 @@ impl<'a> Held<'a> {
                 let path = self.folder.path(&dir);
                 let access = own_access(&path);
                 match fs::remove_dir(&path) {
-                    Ok(()) => self.log.removed.push((dir, access)),
+                    Ok(()) => {
+                        self.log.removed.push((dir, access));
+                        hit(failpoint::DIR_REMOVED);
+                    }
                     Err(error) if is_gone(&error) => {}
                     Err(error) => return Err(self.at(&dir)(error)),
                 }
@@ -484,12 +575,11 @@ impl<'a> Held<'a> {
                 }
             }
 
-            if !wanted.gets_files {
-                continue;
-            }
-
             match fs::create_dir(&path) {
-                Ok(()) => self.log.created.push(wanted.path.clone()),
+                Ok(()) => {
+                    self.log.created.push(wanted.path.clone());
+                    hit(failpoint::DIR_CREATED);
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
                 Err(error) => return Err(self.in_the_way(&wanted.path)(error)),
             }

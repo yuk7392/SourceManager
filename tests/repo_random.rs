@@ -64,6 +64,17 @@ fn change_case(place: &Place, path: &WPath, dice: &mut Dice) {
 fn disturb(place: &Place, dice: &mut Dice, with_links: bool) {
     let name = *dice.pick(&NAMES);
     let target = place.path(name);
+    if !with_links && dice.below(6) == 0 {
+        let empty = empty_dirs(&place.root);
+        if dice.below(3) > 0 {
+            let _ = fs::create_dir_all(target.join("속"));
+        } else if let Some(dir) = empty.iter().nth(dice.below(empty.len().max(1))) {
+            fs::remove_dir(dir.under(&place.root)).unwrap();
+        }
+
+        return;
+    }
+
     let is_blocked = target.is_dir() || target.ancestors().skip(1).any(|dir| dir.is_file());
     let is_free = !is_blocked && !target.exists();
     let action = dice.below(if with_links { 9 } else { 7 });
