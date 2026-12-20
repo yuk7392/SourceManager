@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sourcemanager::store::{
-    Cause, Id, JournalState, Op, RefKind, Store, Writer, compute_ref, parallel_map,
+    Branch, Cause, ChunkList, Commit, Conflict, FileChange, FileValue, Id, JournalState, Merge, Op,
+    OpKind, Ref, RefKind, State, Store, Timestamp, Tree, TreeEntry, Writer, compute_ref,
+    parallel_map,
 };
+use sourcemanager::wpath::WPath;
 use sourcemanager::{ErrorKind, win};
 use store_support::*;
 
@@ -971,4 +974,210 @@ fn a_head_that_lags_behind_is_brought_up_before_writing() {
             assert!(fs::read(&paths[1]).unwrap() == new);
         }
     }
+}
+
+fn some_op(state: Id) -> Op {
+    Op {
+        previous: Id::NONE,
+        kind: OpKind::Normal,
+        time: Timestamp {
+            unix_ms: 0,
+            offset_minutes: 0,
+        },
+        command: "x".into(),
+        message: String::new(),
+        state_before: Id::NONE,
+        state_after: state,
+        target: Id::NONE,
+        below: Id::NONE,
+        redo_below: Id::NONE,
+        changes: Vec::new(),
+    }
+}
+
+fn change(content: Ref, attributes: u32) -> Vec<FileChange> {
+    vec![FileChange {
+        path: WPath::from_bytes(b"a".to_vec()).unwrap(),
+        before: None,
+        after: Some(FileValue {
+            content,
+            attributes,
+        }),
+    }]
+}
+
+#[test]
+fn objects_that_point_at_nothing_are_refused() {
+    let temp = TempDir::new("dangling");
+    create(&temp.root(), "init", &Vec::new());
+    let writer = Writer::open(&temp.root()).unwrap();
+    let blob = writer.put_file(&mut &b"x"[..]).unwrap();
+    let tree_of = |target: Ref| Tree {
+        entries: vec![TreeEntry {
+            target,
+            name: b"a".to_vec(),
+        }],
+    };
+    let tree = writer.put(&tree_of(blob)).unwrap();
+    let time = some_op(Id::NONE).time;
+    let commit_of = |tree: Id, parents: Vec<Id>| Commit {
+        tree,
+        parents,
+        time,
+        message: String::new(),
+    };
+    let commit = writer.put(&commit_of(tree, Vec::new())).unwrap();
+    let state_of = |commit: Id, shelf: Id, merge: Option<Merge>| State {
+        current: "main".into(),
+        branches: vec![Branch {
+            name: "main".into(),
+            commit,
+            shelf,
+        }],
+        merge,
+    };
+    let merge_of = |commit: Id, base: Option<Ref>| {
+        Some(Merge {
+            branch: "other".into(),
+            commit,
+            conflicts: vec![Conflict {
+                path: WPath::from_bytes(b"a".to_vec()).unwrap(),
+                base,
+                ours: None,
+                theirs: None,
+                is_resolved: false,
+            }],
+        })
+    };
+    let state = writer
+        .put(&state_of(commit, tree, merge_of(commit, Some(blob))))
+        .unwrap();
+    let op = writer
+        .put(&Op {
+            changes: change(blob, 7),
+            ..some_op(state)
+        })
+        .unwrap();
+
+    for lost in [Id([9; 32]), Id::NONE] {
+        let lost_blob = Ref { id: lost, ..blob };
+        assert!(writer.put(&tree_of(lost_blob)).is_err());
+        assert!(writer.put(&tree_of(Ref::tree(lost))).is_err());
+        assert!(writer.put(&commit_of(lost, Vec::new())).is_err());
+        assert!(writer.put(&commit_of(tree, vec![commit, lost])).is_err());
+        assert!(
+            writer
+                .put(&state_of(commit, tree, merge_of(lost, None)))
+                .is_err()
+        );
+        let conflicted = merge_of(commit, Some(lost_blob));
+        assert!(writer.put(&state_of(commit, tree, conflicted)).is_err());
+        assert!(writer.put(&some_op(lost)).is_err());
+        let changed = Op {
+            changes: change(lost_blob, 0),
+            ..some_op(state)
+        };
+        assert!(writer.put(&changed).is_err());
+        let chunks = ChunkList {
+            size: 2,
+            chunks: vec![(blob.id, 1), (lost, 1)],
+        };
+        assert!(writer.put(&chunks).is_err());
+        let aimless = Op {
+            kind: OpKind::Undo,
+            target: lost,
+            ..some_op(state)
+        };
+        assert!(writer.put(&aimless).is_err());
+    }
+
+    let lost = Id([9; 32]);
+    assert!(writer.put(&state_of(lost, Id::NONE, None)).is_err());
+    assert!(writer.put(&state_of(Id::NONE, lost, None)).is_err());
+    writer.put(&state_of(Id::NONE, Id::NONE, None)).unwrap();
+    let base = some_op(state);
+    for wrong in [
+        Op {
+            previous: lost,
+            ..base.clone()
+        },
+        Op {
+            state_before: lost,
+            ..base.clone()
+        },
+        Op {
+            below: lost,
+            ..base.clone()
+        },
+        Op {
+            redo_below: lost,
+            ..base.clone()
+        },
+    ] {
+        assert!(writer.put(&wrong).is_err());
+    }
+
+    let undo = Op {
+        kind: OpKind::Undo,
+        previous: op,
+        target: op,
+        below: op,
+        redo_below: op,
+        state_before: state,
+        ..base
+    };
+    writer.put(&undo).unwrap();
+}
+
+#[test]
+fn objects_that_could_not_be_read_back_are_refused() {
+    let temp = TempDir::new("unreadable-objects");
+    create(&temp.root(), "init", &Vec::new());
+    let writer = Writer::open(&temp.root()).unwrap();
+    let blob = writer.put_file(&mut &b"x"[..]).unwrap();
+    let tree = writer.put(&Tree::default()).unwrap();
+    let state = writer
+        .put(&State {
+            current: "main".into(),
+            branches: Vec::new(),
+            merge: None,
+        })
+        .unwrap();
+    for attributes in [8, 0x20, 0x8000_0000] {
+        let op = Op {
+            changes: change(blob, attributes),
+            ..some_op(state)
+        };
+        assert!(writer.put(&op).is_err(), "{attributes}");
+    }
+
+    let sized_tree = Ref {
+        size: 1,
+        ..Ref::tree(tree)
+    };
+    let holder = Tree {
+        entries: vec![TreeEntry {
+            target: sized_tree,
+            name: b"a".to_vec(),
+        }],
+    };
+    assert!(writer.put(&holder).is_err());
+    for (size, chunks) in [
+        (1, vec![(blob.id, 1)]),
+        (3, vec![(blob.id, 1), (blob.id, 1)]),
+        (1, vec![(blob.id, 1), (blob.id, 0)]),
+        (1 + (1 << 21), vec![(blob.id, 1), (blob.id, 1 << 21)]),
+    ] {
+        assert!(writer.put(&ChunkList { size, chunks }).is_err());
+    }
+
+    let rootless = Op {
+        changes: vec![FileChange {
+            path: WPath::root(),
+            before: None,
+            after: None,
+        }],
+        ..some_op(state)
+    };
+    assert!(writer.put(&rootless).is_err());
 }

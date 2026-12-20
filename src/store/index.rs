@@ -98,6 +98,26 @@ impl ReadAt for Source {
     }
 }
 
+struct Page {
+    number: Option<usize>,
+    count: usize,
+    bytes: [u8; PAGE],
+}
+
+impl Page {
+    fn new() -> Self {
+        Self {
+            number: None,
+            count: 0,
+            bytes: [0; PAGE],
+        }
+    }
+
+    fn entry(&self, slot: usize) -> &[u8] {
+        &self.bytes[slot * ENTRY..(slot + 1) * ENTRY]
+    }
+}
+
 struct Segment {
     path: Option<PathBuf>,
     source: Source,
@@ -206,7 +226,13 @@ impl Segment {
         })
     }
 
-    fn page(&self, number: usize, buffer: &mut [u8; PAGE]) -> Lookup<usize> {
+    fn load(&self, number: usize, page: &mut Page) -> Lookup<()> {
+        if page.number == Some(number) {
+            return Ok(());
+        }
+
+        page.number = None;
+        let buffer = &mut page.bytes;
         let offset = PAGE as u64 * (1 + number as u64);
         let filled = read_fully(&self.source, offset, buffer).map_err(|_| IndexDamaged)?;
         let count_bytes = buffer[PAGE_COUNT_AT..PAGE_COUNT_AT + 4].try_into().unwrap();
@@ -215,32 +241,32 @@ impl Segment {
             return Err(IndexDamaged);
         }
 
-        Ok(count)
+        page.count = count;
+        page.number = Some(number);
+        Ok(())
     }
 
-    fn find(&self, id: &Id) -> Lookup<Option<Entry>> {
+    fn find(&self, id: &Id, page: &mut Page) -> Lookup<Option<Entry>> {
         let prefix = prefix_of(id);
         let first = self
             .page_starts
             .partition_point(|&start| start < prefix)
             .saturating_sub(1);
         let end = self.page_starts.partition_point(|&start| start <= prefix);
-        let mut buffer = [0; PAGE];
         for number in first..end {
-            let count = self.page(number, &mut buffer)?;
-            let entry_at = |slot: usize| &buffer[slot * ENTRY..(slot + 1) * ENTRY];
-            let (mut low, mut high) = (0, count);
+            self.load(number, page)?;
+            let (mut low, mut high) = (0, page.count);
             while low < high {
                 let middle = (low + high) / 2;
-                if entry_at(middle)[..32] < id.0[..] {
+                if page.entry(middle)[..32] < id.0[..] {
                     low = middle + 1;
                 } else {
                     high = middle;
                 }
             }
 
-            if low < count && entry_at(low)[..32] == id.0 {
-                return Entry::from_bytes(entry_at(low))
+            if low < page.count && page.entry(low)[..32] == id.0 {
+                return Entry::from_bytes(page.entry(low))
                     .map(Some)
                     .ok_or(IndexDamaged);
             }
@@ -251,11 +277,11 @@ impl Segment {
 
     fn entries(&self) -> Lookup<Vec<Entry>> {
         let mut entries = Vec::with_capacity(self.count);
-        let mut buffer = [0; PAGE];
+        let mut page = Page::new();
         for number in 0..self.page_starts.len() {
-            let count = self.page(number, &mut buffer)?;
-            for bytes in buffer.as_chunks::<ENTRY>().0.iter().take(count) {
-                entries.push(Entry::from_bytes(bytes).ok_or(IndexDamaged)?);
+            self.load(number, &mut page)?;
+            for slot in 0..page.count {
+                entries.push(Entry::from_bytes(page.entry(slot)).ok_or(IndexDamaged)?);
             }
         }
 
@@ -474,12 +500,44 @@ impl Index {
             contents.segments.clone()
         };
         for segment in segments.iter().rev() {
-            if let Some(entry) = segment.find(id)? {
+            if let Some(entry) = segment.find(id, &mut Page::new())? {
                 return Ok(Some(entry));
             }
         }
 
         Ok(None)
+    }
+
+    pub fn holds_all(&self, wanted: &[(Id, Kind)]) -> Lookup<bool> {
+        let (mut wanted, segments) = {
+            let contents = self.read();
+            let mut older = Vec::new();
+            for (id, kind) in wanted {
+                match contents.recent.get(id) {
+                    Some(entry) if entry.kind == *kind => {}
+                    Some(_) => return Ok(false),
+                    None => older.push((*id, *kind)),
+                }
+            }
+
+            (older, contents.segments.clone())
+        };
+        wanted.sort_unstable_by_key(|(id, _)| *id);
+        for segment in segments.iter().rev() {
+            let mut page = Page::new();
+            let mut absent = Vec::new();
+            for (id, kind) in wanted {
+                match segment.find(&id, &mut page)? {
+                    Some(entry) if entry.kind == kind => {}
+                    Some(_) => return Ok(false),
+                    None => absent.push((id, kind)),
+                }
+            }
+
+            wanted = absent;
+        }
+
+        Ok(wanted.is_empty())
     }
 
     pub fn find_recent(&self, id: &Id) -> Option<Entry> {
@@ -735,11 +793,17 @@ mod tests {
             assert_eq!(segment.last, entry(count - 1).position);
             assert_eq!(segment.entries().unwrap(), entries);
             for wanted in &entries {
-                assert_eq!(segment.find(&wanted.id).unwrap(), Some(*wanted));
+                assert_eq!(
+                    segment.find(&wanted.id, &mut Page::new()).unwrap(),
+                    Some(*wanted)
+                );
             }
 
             for absent in count..count + 500 {
-                assert_eq!(segment.find(&entry(absent).id).unwrap(), None);
+                assert_eq!(
+                    segment.find(&entry(absent).id, &mut Page::new()).unwrap(),
+                    None
+                );
             }
         }
     }
@@ -759,7 +823,10 @@ mod tests {
         let image = Segment::image(&[1; 16], Position::START, entry(1).position, &entries);
         let segment = Segment::parse(Source::Memory(image), None, &[1; 16]).unwrap();
         for wanted in &entries {
-            assert_eq!(segment.find(&wanted.id).unwrap(), Some(*wanted));
+            assert_eq!(
+                segment.find(&wanted.id, &mut Page::new()).unwrap(),
+                Some(*wanted)
+            );
         }
     }
 
@@ -776,7 +843,7 @@ mod tests {
                 continue;
             };
             for wanted in &entries {
-                if let Ok(found) = segment.find(&wanted.id) {
+                if let Ok(found) = segment.find(&wanted.id, &mut Page::new()) {
                     assert_eq!(found, Some(*wanted));
                 }
             }

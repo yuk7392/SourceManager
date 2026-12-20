@@ -4,9 +4,11 @@ use super::message;
 use crate::codec::chunker::MAX_CHUNK;
 use crate::codec::sha256::sha256;
 use crate::wpath::{self, WPath};
-use crate::{Error, Result};
+use crate::{Error, Result, win};
 
 const CHUNK_LIMIT: u32 = MAX_CHUNK as u32;
+const KEPT_ATTRIBUTES: u32 =
+    win::ATTRIBUTE_READONLY | win::ATTRIBUTE_HIDDEN | win::ATTRIBUTE_SYSTEM;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub [u8; 32]);
@@ -79,7 +81,21 @@ pub struct Ref {
     pub id: Id,
 }
 
+impl RefKind {
+    fn of_object(self) -> Kind {
+        match self {
+            Self::Blob => Kind::Blob,
+            Self::Chunks => Kind::Chunks,
+            Self::Tree => Kind::Tree,
+        }
+    }
+}
+
 impl Ref {
+    fn target(&self) -> (Id, Kind) {
+        (self.id, self.kind.of_object())
+    }
+
     pub fn tree(id: Id) -> Self {
         Self {
             kind: RefKind::Tree,
@@ -194,8 +210,18 @@ pub trait Object: Sized {
     const KIND: Kind;
     const NAME: &'static str;
 
-    fn encode(&self) -> Result<Vec<u8>>;
+    fn write(&self, encoder: &mut Encoder) -> Result<()>;
     fn parse(reader: &mut Reader) -> Option<Self>;
+    fn references(&self) -> Vec<(Id, Kind)>;
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::default();
+        self.write(&mut encoder)?;
+        let is_readable = Self::decode(&encoder.bytes).is_ok();
+        is_readable
+            .then_some(encoder.bytes)
+            .ok_or_else(|| message::internal(&format!("꼴이 어긋난 {}", Self::NAME)))
+    }
 
     fn decode(payload: &[u8]) -> Result<Self> {
         let mut reader = Reader { rest: payload };
@@ -314,7 +340,7 @@ impl<'a> Reader<'a> {
 }
 
 #[derive(Default)]
-struct Encoder {
+pub struct Encoder {
     bytes: Vec<u8>,
 }
 
@@ -376,8 +402,8 @@ impl Encoder {
     }
 }
 
-fn out_of_order(what: &str) -> Error {
-    message::internal(&format!("순서가 어긋난 {what}"))
+fn unless_none(id: Id, kind: Kind) -> Option<(Id, Kind)> {
+    (!id.is_none()).then_some((id, kind))
 }
 
 fn is_ascending<'a>(names: impl Iterator<Item = &'a [u8]>) -> bool {
@@ -388,8 +414,7 @@ impl Object for ChunkList {
     const KIND: Kind = Kind::Chunks;
     const NAME: &'static str = "조각 목록";
 
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut encoder = Encoder::default();
+    fn write(&self, encoder: &mut Encoder) -> Result<()> {
         encoder
             .raw(&self.size.to_le_bytes())
             .count(self.chunks.len())?;
@@ -397,7 +422,7 @@ impl Object for ChunkList {
             encoder.id(id).raw(&length.to_le_bytes());
         }
 
-        Ok(encoder.bytes)
+        Ok(())
     }
 
     fn parse(reader: &mut Reader) -> Option<Self> {
@@ -410,18 +435,18 @@ impl Object for ChunkList {
         let is_valid = total == size && has_valid_lengths && chunks.len() >= 2;
         is_valid.then_some(Self { size, chunks })
     }
+
+    fn references(&self) -> Vec<(Id, Kind)> {
+        let blobs = self.chunks.iter();
+        blobs.map(|&(id, _)| (id, Kind::Blob)).collect()
+    }
 }
 
 impl Object for Tree {
     const KIND: Kind = Kind::Tree;
     const NAME: &'static str = "폴더 목록";
 
-    fn encode(&self) -> Result<Vec<u8>> {
-        if !is_ascending(self.entries.iter().map(|entry| entry.name.as_slice())) {
-            return Err(out_of_order(Self::NAME));
-        }
-
-        let mut encoder = Encoder::default();
+    fn write(&self, encoder: &mut Encoder) -> Result<()> {
         encoder.count(self.entries.len())?;
         for entry in &self.entries {
             if !wpath::is_valid_name(&entry.name) {
@@ -434,7 +459,7 @@ impl Object for Tree {
             encoder.reference(&entry.target).short(&entry.name)?;
         }
 
-        Ok(encoder.bytes)
+        Ok(())
     }
 
     fn parse(reader: &mut Reader) -> Option<Self> {
@@ -450,14 +475,18 @@ impl Object for Tree {
                 .all(|entry| wpath::is_valid_name(&entry.name));
         is_valid.then_some(Self { entries })
     }
+
+    fn references(&self) -> Vec<(Id, Kind)> {
+        let entries = self.entries.iter();
+        entries.map(|entry| entry.target.target()).collect()
+    }
 }
 
 impl Object for Commit {
     const KIND: Kind = Kind::Commit;
     const NAME: &'static str = "commit";
 
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut encoder = Encoder::default();
+    fn write(&self, encoder: &mut Encoder) -> Result<()> {
         let parent_count = u8::try_from(self.parents.len())
             .map_err(|_| message::internal("부모가 너무 많은 commit"))?;
         encoder.id(&self.tree).u8(parent_count);
@@ -466,7 +495,7 @@ impl Object for Commit {
         }
 
         encoder.time(&self.time).long(&self.message)?;
-        Ok(encoder.bytes)
+        Ok(())
     }
 
     fn parse(reader: &mut Reader) -> Option<Self> {
@@ -482,18 +511,18 @@ impl Object for Commit {
             message: reader.long_text()?,
         })
     }
+
+    fn references(&self) -> Vec<(Id, Kind)> {
+        let parents = self.parents.iter().map(|&parent| (parent, Kind::Commit));
+        parents.chain([(self.tree, Kind::Tree)]).collect()
+    }
 }
 
 impl Object for State {
     const KIND: Kind = Kind::State;
     const NAME: &'static str = "상태";
 
-    fn encode(&self) -> Result<Vec<u8>> {
-        if !is_ascending(self.branches.iter().map(|branch| branch.name.as_bytes())) {
-            return Err(out_of_order("브랜치 목록"));
-        }
-
-        let mut encoder = Encoder::default();
+    fn write(&self, encoder: &mut Encoder) -> Result<()> {
         encoder
             .short(self.current.as_bytes())?
             .count(self.branches.len())?;
@@ -520,7 +549,7 @@ impl Object for State {
             }
         }
 
-        Ok(encoder.bytes)
+        Ok(())
     }
 
     fn parse(reader: &mut Reader) -> Option<Self> {
@@ -554,18 +583,31 @@ impl Object for State {
             merge,
         })
     }
+
+    fn references(&self) -> Vec<(Id, Kind)> {
+        let mut references = Vec::new();
+        for branch in &self.branches {
+            references.extend(unless_none(branch.commit, Kind::Commit));
+            references.extend(unless_none(branch.shelf, Kind::Tree));
+        }
+
+        if let Some(merge) = &self.merge {
+            references.push((merge.commit, Kind::Commit));
+            for conflict in &merge.conflicts {
+                let sides = [conflict.base, conflict.ours, conflict.theirs];
+                references.extend(sides.iter().flatten().map(Ref::target));
+            }
+        }
+
+        references
+    }
 }
 
 impl Object for Op {
     const KIND: Kind = Kind::Op;
     const NAME: &'static str = "작업 기록";
 
-    fn encode(&self) -> Result<Vec<u8>> {
-        if !is_ascending(self.changes.iter().map(|change| change.path.as_bytes())) {
-            return Err(out_of_order("파일 변경 목록"));
-        }
-
-        let mut encoder = Encoder::default();
+    fn write(&self, encoder: &mut Encoder) -> Result<()> {
         encoder
             .id(&self.previous)
             .u8(self.kind as u8)
@@ -585,14 +627,17 @@ impl Object for Op {
                 .file_value(change.after.as_ref());
         }
 
-        Ok(encoder.bytes)
+        Ok(())
     }
 
     fn parse(reader: &mut Reader) -> Option<Self> {
         let file_value = |reader: &mut Reader| {
-            Some(FileValue {
-                content: reader.reference()?,
-                attributes: reader.u32()?,
+            let content = reader.reference()?;
+            let attributes = reader.u32()?;
+            let is_known = attributes & !KEPT_ATTRIBUTES == 0;
+            is_known.then_some(FileValue {
+                content,
+                attributes,
             })
         };
         let op = Self {
@@ -621,6 +666,25 @@ impl Object for Op {
         };
         let is_valid = is_ascending(op.changes.iter().map(|change| change.path.as_bytes()));
         is_valid.then_some(op)
+    }
+
+    fn references(&self) -> Vec<(Id, Kind)> {
+        let mut references = vec![(self.state_after, Kind::State)];
+        references.extend(unless_none(self.previous, Kind::Op));
+        references.extend(unless_none(self.state_before, Kind::State));
+        references.extend(unless_none(self.below, Kind::Op));
+        references.extend(unless_none(self.redo_below, Kind::Op));
+        if self.kind != OpKind::Normal || !self.target.is_none() {
+            references.push((self.target, Kind::Op));
+        }
+
+        for change in &self.changes {
+            let values = [&change.before, &change.after];
+            let values = values.into_iter().flatten();
+            references.extend(values.map(|value| value.content.target()));
+        }
+
+        references
     }
 }
 

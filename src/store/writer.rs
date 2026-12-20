@@ -105,7 +105,32 @@ impl Writer {
     }
 
     pub fn put<T: Object>(&self, object: &T) -> Result<Id> {
-        self.put_payload(T::KIND, &object.encode()?)
+        let payload = object.encode()?;
+        if !self.holds_all(&object.references())? {
+            let what = format!("저장하지 않은 내용을 가리키는 {}", T::NAME);
+            return Err(message::internal(&what));
+        }
+
+        self.put_payload(T::KIND, &payload)
+    }
+
+    fn holds_all(&self, references: &[(Id, Kind)]) -> Result<bool> {
+        if references.iter().any(|(id, _)| id.is_none()) {
+            return Ok(false);
+        }
+
+        loop {
+            let was_rebuilt = self.store.is_rebuilt.load(Ordering::Acquire);
+            if let Ok(true) = self.store.index.holds_all(references) {
+                return Ok(true);
+            }
+
+            if was_rebuilt {
+                return Ok(false);
+            }
+
+            self.store.rebuild_index()?;
+        }
     }
 
     pub fn put_file(&self, reader: &mut dyn Read) -> Result<Ref> {

@@ -4,7 +4,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sourcemanager::store::{Id, Ref, Store, Writer, compute_ref, parallel_map};
+use sourcemanager::store::{
+    Id, Op, Ref, Store, Tree, TreeEntry, Writer, compute_ref, parallel_map,
+};
 use store_support::*;
 
 fn timed<T>(label: &str, work: impl FnOnce() -> T) -> T {
@@ -184,4 +186,44 @@ fn million_objects_speed() {
     assert!(!store.contains(&Id([1; 32])).unwrap());
     timed("open after rebuild", || Store::open(&root).unwrap());
     println!("peak {:.0}MB", peak_memory() as f64 / 1e6);
+}
+
+#[test]
+#[ignore = "measures time with wide objects"]
+fn wide_objects_speed() {
+    let temp = TempDir::new("perf-wide");
+    let root = temp.root();
+    let files = small_files("a", 10_000);
+    create(&root, "init", &files);
+    let numbers: Vec<u32> = (0..500_000).collect();
+    let mut writer = Writer::open(&root).unwrap();
+    parallel_map(&numbers, |number| {
+        let text = format!("object {number}");
+        writer.put_file(&mut text.as_bytes()).unwrap()
+    });
+    publish(&mut writer, "many");
+    writer.finish();
+
+    let store = Store::open(&root).unwrap();
+    let many: Op = store.read(&store.head().op).unwrap();
+    let init: Op = store.read(&many.previous).unwrap();
+    for round in 0..3u32 {
+        let writer = Writer::open(&root).unwrap();
+        let mut entries: Vec<TreeEntry> = init
+            .changes
+            .iter()
+            .map(|change| TreeEntry {
+                target: change.after.unwrap().content,
+                name: change.path.name().to_vec(),
+            })
+            .collect();
+        entries[0].name = format!("!{round}").into_bytes();
+        let tree = Tree { entries };
+        timed("tree of 10,000", || writer.put(&tree).unwrap());
+        let op = Op {
+            message: format!("{round}"),
+            ..init.clone()
+        };
+        timed("op of 10,000", || writer.put(&op).unwrap());
+    }
 }
