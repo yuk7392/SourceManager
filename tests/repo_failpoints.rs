@@ -516,6 +516,7 @@ fn putting_back_keeps_the_access_of_folders() {
     set_up(&place, "switch");
     let_others_read(&place.root);
     let dir = place.path("only/on");
+    fs::remove_dir(dir.join("hollow")).unwrap();
     keep_to_oneself(&dir);
     let access = access_of(&dir);
     let before = place.picture();
