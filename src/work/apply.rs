@@ -18,12 +18,13 @@ use super::read::{
     stat_of,
 };
 use crate::store::failpoint::hit;
-use crate::store::{FileValue, Store, compute_ref, parallel_map};
+use crate::store::{FileValue, Store, compute_ref, parallel_map, parallel_map_within};
 use crate::win;
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
 const PATIENCE: Duration = Duration::from_millis(700);
+const MOST_PLACING_THREADS: usize = 8;
 const WRITTEN_ALONE: u64 = 4 * 1024 * 1024;
 
 const UNTOUCHED: u8 = 0;
@@ -320,7 +321,7 @@ impl<'a> Held<'a> {
         let mut dirs: Vec<Vec<&Item>> = by_dir.into_values().collect();
         dirs.sort_by_key(|items| Reverse(items.len()));
         let has_failed = AtomicBool::new(false);
-        parallel_map(&dirs, |items| {
+        parallel_map_within(MOST_PLACING_THREADS, &dirs, |items| {
             for item in items {
                 if has_failed.load(Ordering::Relaxed) {
                     break;

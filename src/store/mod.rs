@@ -17,7 +17,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use check::{Cause, CheckReport, Damage};
-pub use content::{compute_ref, parallel_map, thread_count, thread_count_within};
+pub use content::{
+    compute_ref, parallel_map, parallel_map_within, thread_count, thread_count_within,
+};
 pub use head::{Head, Journal};
 pub use layout::ProjectId;
 pub use mirror::Mirror;

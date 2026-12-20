@@ -32,7 +32,15 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub fn parallel_map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = thread_count().min(items.len());
+    parallel_map_within(MOST_THREADS, items, work)
+}
+
+pub fn parallel_map_within<T: Sync, R: Send>(
+    most_threads: usize,
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let threads = thread_count_within(most_threads).min(items.len());
     if threads < 2 {
         return items.iter().map(work).collect();
     }
