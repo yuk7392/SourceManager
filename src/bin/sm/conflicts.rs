@@ -21,7 +21,6 @@ pub fn list(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
         };
         let word = screen.paint(style, &words::pad(word, 7));
         let path = repo.show_path(&conflict.path);
-        let path = screen.clean(&path);
         let note = describe(conflict, &merge.branch);
         screen.line(format!("  {word}  {path}{note}"));
     }

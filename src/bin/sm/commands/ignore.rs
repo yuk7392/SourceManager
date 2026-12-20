@@ -30,14 +30,14 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     if !outcome.added.is_empty() {
         screen.line(".smignore에 제외 규칙을 더했습니다.");
         for pattern in &outcome.added {
-            screen.line(format!("  {}", screen.clean(pattern)));
+            screen.line(format!("  {pattern}"));
         }
     }
 
     if !outcome.already_present.is_empty() {
         screen.line("이미 있는 규칙이라 더하지 않았습니다.");
         for pattern in &outcome.already_present {
-            screen.line(format!("  {}", screen.clean(pattern)));
+            screen.line(format!("  {pattern}"));
         }
     }
 

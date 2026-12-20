@@ -86,7 +86,7 @@ pub fn list_changes(screen: &mut Screen, repo: &Repo, changes: &[Change], most: 
     for change in changes.iter().take(most) {
         let kind = kind(screen, change.kind);
         let path = repo.show_path(&change.path);
-        screen.line(format!("  {kind}  {}", screen.clean(&path)));
+        screen.line(format!("  {kind}  {path}"));
     }
 
     say_how_many_more(screen, changes.len(), most);
@@ -101,7 +101,7 @@ pub fn list_paths<'a>(
     let count = paths.len();
     for path in paths.take(most) {
         let path = repo.show_path(path);
-        screen.line(format!("  {}", screen.clean(&path)));
+        screen.line(format!("  {path}"));
     }
 
     say_how_many_more(screen, count, most);
@@ -148,7 +148,7 @@ pub fn commit_row(screen: &Screen, entry: &LogEntry) -> String {
         "{}  {}  {place}{}",
         screen.paint(Style::Notice, &entry.id.short()),
         when(screen, &entry.commit.time),
-        screen.clean(first_line(&entry.commit.message))
+        first_line(&entry.commit.message)
     )
 }
 

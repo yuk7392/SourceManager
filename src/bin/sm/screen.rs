@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::{self, ErrorKind, Write};
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use sourcemanager::error::describe_io;
@@ -21,7 +22,21 @@ pub enum Style {
     Place,
 }
 
+const STYLES: [Style; 6] = [
+    Style::Strong,
+    Style::Faint,
+    Style::Good,
+    Style::Bad,
+    Style::Notice,
+    Style::Place,
+];
+const MARKS: RangeInclusive<char> = '\u{FDD0}'..='\u{FDEF}';
+
 impl Style {
+    fn mark(self) -> char {
+        char::from_u32(*MARKS.start() as u32 + self as u32).unwrap_or(*MARKS.end())
+    }
+
     fn code(self) -> &'static str {
         match self {
             Style::Strong => "1",
@@ -52,11 +67,12 @@ pub struct Screen {
 
 impl Screen {
     pub fn new() -> Self {
+        let is_console = win::is_console(Stream::Output);
         Self {
             waiting: String::new(),
             written: None,
-            is_console: win::is_console(Stream::Output),
-            has_color: wants_color() && win::enable_color(Stream::Output),
+            is_console,
+            has_color: is_console && wants_color() && win::enable_color(Stream::Output),
             is_closed: false,
             failure: None,
             progress: None,
@@ -65,7 +81,13 @@ impl Screen {
 
     pub fn line(&mut self, text: impl AsRef<str>) {
         self.clear_progress();
-        self.waiting.push_str(text.as_ref());
+        let text = text.as_ref();
+        let text = if self.is_console {
+            for_console(text, self.has_color)
+        } else {
+            Cow::Borrowed(text)
+        };
+        self.waiting.push_str(&text);
         self.waiting.push('\n');
         if self.waiting.len() >= FULL {
             self.flush();
@@ -92,17 +114,9 @@ impl Screen {
 
     pub fn paint(&self, style: Style, text: &str) -> String {
         if self.has_color && !text.is_empty() {
-            format!("\x1b[{}m{text}\x1b[0m", style.code())
+            format!("{}{text}{}", style.mark(), MARKS.end())
         } else {
             text.to_owned()
-        }
-    }
-
-    pub fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.is_console {
-            without_controls(text)
-        } else {
-            Cow::Borrowed(text)
         }
     }
 
@@ -189,7 +203,7 @@ impl Screen {
         let is_console = win::is_console(Stream::Error);
         let has_color = wants_color() && win::enable_color(Stream::Error);
         let message = if is_console {
-            without_controls(message)
+            for_console(message, false)
         } else {
             Cow::Borrowed(message)
         };
@@ -236,13 +250,32 @@ fn is_closed_pipe(error: &io::Error) -> bool {
     error.kind() == ErrorKind::BrokenPipe || error.raw_os_error() == Some(ERROR_NO_DATA)
 }
 
-fn without_controls(text: &str) -> Cow<'_, str> {
-    let is_hidden = |letter: char| letter.is_control() && !matches!(letter, '\t' | '\n');
-    if text.contains(is_hidden) {
-        Cow::Owned(text.replace(is_hidden, "\u{FFFD}"))
-    } else {
-        Cow::Borrowed(text)
+fn is_hidden(letter: char) -> bool {
+    let turns_text = matches!(
+        letter,
+        '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    );
+    let is_control = letter.is_control() && !matches!(letter, '\t' | '\n');
+    turns_text || is_control || MARKS.contains(&letter)
+}
+
+fn for_console(text: &str, has_color: bool) -> Cow<'_, str> {
+    if !text.contains(is_hidden) {
+        return Cow::Borrowed(text);
     }
+
+    let mut shown = String::with_capacity(text.len());
+    for letter in text.chars() {
+        let style = STYLES.iter().find(|style| style.mark() == letter);
+        match style {
+            Some(style) if has_color => shown.push_str(&format!("\x1b[{}m", style.code())),
+            None if has_color && letter == *MARKS.end() => shown.push_str("\x1b[0m"),
+            _ if is_hidden(letter) => shown.push('\u{FFFD}'),
+            _ => shown.push(letter),
+        }
+    }
+
+    Cow::Owned(shown)
 }
 
 fn write(stream: Stream, is_console: bool, text: &str) -> io::Result<()> {
@@ -266,8 +299,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_letters_cannot_reach_the_console() {
-        assert_eq!(without_controls("가\t나\n"), "가\t나\n");
-        assert_eq!(without_controls("a\x1b[31m\r"), "a\u{FFFD}[31m\u{FFFD}");
+    fn only_our_colors_reach_the_console() {
+        let mut screen = Screen {
+            is_console: true,
+            has_color: true,
+            ..Screen::new()
+        };
+        assert_eq!(for_console("가\t나\n", true), "가\t나\n");
+        assert_eq!(for_console("a\x1b[31m\r", true), "a\u{FFFD}[31m\u{FFFD}");
+        assert_eq!(for_console("a\u{202E}gpj.exe", true), "a\u{FFFD}gpj.exe");
+        let painted = screen.paint(Style::Bad, "a\x1b[2J");
+        screen.line(format!("  {painted} b\u{7}"));
+        assert_eq!(
+            std::mem::take(&mut screen.waiting),
+            "  \x1b[31ma\u{FFFD}[2J\x1b[0m b\u{FFFD}\n"
+        );
+        assert_eq!(for_console(&painted, false), "\u{FFFD}a\u{FFFD}[2J\u{FFFD}");
+        for style in STYLES {
+            let painted = for_console(&screen.paint(style, "x"), true).into_owned();
+            assert_eq!(painted, format!("\x1b[{}mx\x1b[0m", style.code()));
+        }
     }
 }

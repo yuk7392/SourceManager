@@ -78,7 +78,7 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
         ));
         for unreadable in &status.unreadable {
             let path = repo.show_path(&unreadable.path);
-            screen.line(format!("  {}: {}", screen.clean(&path), unreadable.reason));
+            screen.line(format!("  {path}: {}", unreadable.reason));
         }
     }
 

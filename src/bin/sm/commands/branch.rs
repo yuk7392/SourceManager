@@ -110,7 +110,7 @@ fn show(screen: &mut Screen, branch: &BranchInfo, longest: usize) {
             "{}  {}  {}",
             screen.paint(Style::Notice, &branch.id.short()),
             words::when(screen, &commit.time),
-            screen.clean(words::first_line(&commit.message))
+            words::first_line(&commit.message)
         ),
         None => "(아직 commit이 없습니다)".to_owned(),
     };

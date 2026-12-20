@@ -41,7 +41,7 @@ impl LineEnding {
 pub fn show(screen: &mut Screen, repo: &Repo, file: &ComparedFile) {
     let kind = words::kind(screen, file.kind);
     let path = repo.show_path(&file.path);
-    let path = screen.paint(Style::Strong, &screen.clean(&path));
+    let path = screen.paint(Style::Strong, &path);
     screen.line(format!("{kind}  {path}"));
     match &file.body {
         Body::Binary if file.kind == ChangeKind::Modified => {
@@ -104,7 +104,7 @@ fn show_line(screen: &mut Screen, line: &DiffLine, number_width: usize) {
     };
     let numbers = format!("{} {}", number(line.old_number), number(line.new_number));
     let numbers = screen.paint(Style::Faint, &numbers);
-    let text = screen.clean(&line.text);
+    let text = &line.text;
     let text = match line.kind {
         LineKind::Context => format!(" {text}"),
         LineKind::Removed => screen.paint(Style::Bad, &format!("-{text}")),

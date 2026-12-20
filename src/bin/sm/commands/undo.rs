@@ -119,10 +119,9 @@ fn show(screen: &mut Screen, entries: &[UndoEntry]) {
             ""
         };
         screen.line(format!(
-            "  {:>number_width$}  {}  {}{}",
+            "  {:>number_width$}  {}  {command}{}",
             index + 1,
             words::when(screen, &entry.time),
-            screen.clean(&command),
             screen.paint(Style::Faint, redone)
         ));
     }

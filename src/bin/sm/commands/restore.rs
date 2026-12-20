@@ -50,7 +50,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
             ChangeKind::Deleted => "  (그때는 없던 파일이라 지웠습니다)",
             _ => "",
         };
-        screen.line(format!("  {}{note}", screen.clean(&path)));
+        screen.line(format!("  {path}{note}"));
     }
 
     words::say_how_many_more(screen, outcome.changes.len(), words::FEW);

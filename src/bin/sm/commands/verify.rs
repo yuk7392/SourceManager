@@ -99,7 +99,7 @@ fn show_affected(screen: &mut Screen, repo: &Repo, affected: &[Affected]) {
 
         if let Some(path) = &one.path {
             let path = repo.show_path(path);
-            screen.line(format!("    {}", screen.clean(&path)));
+            screen.line(format!("    {path}"));
         }
     }
 
@@ -119,10 +119,10 @@ fn owner_text(screen: &Screen, owner: &Owner) -> String {
                 message => message,
             };
             let id = screen.paint(Style::Notice, &id.short());
-            format!("{id}  {}", screen.clean(message))
+            format!("{id}  {message}")
         }
         Owner::Shelf { branch } => format!("{branch} 브랜치에 보관된 변경"),
-        Owner::Command { message, .. } => screen.clean(message).into_owned(),
+        Owner::Command { message, .. } => message.clone(),
     }
 }
 

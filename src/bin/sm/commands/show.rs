@@ -37,7 +37,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
 
     screen.line(words::commit_row(screen, &entry));
     for line in entry.commit.message.trim().lines().skip(1) {
-        screen.line(format!("    {}", screen.clean(line)));
+        screen.line(format!("    {line}"));
     }
 
     if entry.commit.parents.len() > 1 {
