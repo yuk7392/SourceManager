@@ -4,7 +4,7 @@ use super::history::merge_bases;
 use super::tree_of;
 use crate::store::{Conflict, Id, Ref, Store, Writer, parallel_map};
 use crate::text::decode::{Encoding, detect};
-use crate::text::merge::merge_lines;
+use crate::text::merge::{Merged, merge_lines};
 use crate::work::{TreeChange, diff_trees, list_files, list_paths, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, Result};
@@ -84,7 +84,10 @@ fn merge_file(
     ];
     let merged = merge_texts(&texts, labels);
     let (content, is_clean) = match merged {
-        Some((text, conflicts)) => (writer.put_file(&mut text.as_slice())?, conflicts == 0),
+        Some(merged) => (
+            writer.put_file(&mut merged.content.as_slice())?,
+            merged.conflicts == 0,
+        ),
         None => (our_content, false),
     };
     Ok(MergedFile {
@@ -95,49 +98,35 @@ fn merge_file(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Script {
+enum Letters {
     Ascii,
     Utf8,
     Cp949,
     Unknown,
 }
 
-fn script_of(text: &[u8]) -> Option<Script> {
+fn letters_in(text: &[u8]) -> Option<Letters> {
     match detect(text) {
-        Encoding::Utf8 | Encoding::Utf8Bom if text.is_ascii() => Some(Script::Ascii),
-        Encoding::Utf8 | Encoding::Utf8Bom => Some(Script::Utf8),
-        Encoding::Cp949 => Some(Script::Cp949),
-        Encoding::Binary if !text.contains(&0) => Some(Script::Unknown),
-        Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Binary => None,
+        encoding if !encoding.splits_into_lines() => None,
+        Encoding::Cp949 => Some(Letters::Cp949),
+        Encoding::Unknown => Some(Letters::Unknown),
+        _ if text.is_ascii() => Some(Letters::Ascii),
+        _ => Some(Letters::Utf8),
     }
 }
 
-fn merge_texts([base, ours, theirs]: &[Vec<u8>; 3], labels: Labels) -> Option<(Vec<u8>, usize)> {
-    script_of(base)?;
-    let sides = [script_of(ours)?, script_of(theirs)?];
-    let is_any_unknown = sides.contains(&Script::Unknown);
-    let is_mixed = sides[0] != sides[1] && !sides.contains(&Script::Ascii);
+fn merge_texts([base, ours, theirs]: &[Vec<u8>; 3], labels: Labels) -> Option<Merged> {
+    letters_in(base)?;
+    let sides = [letters_in(ours)?, letters_in(theirs)?];
+    let is_any_unknown = sides.contains(&Letters::Unknown);
+    let is_mixed = sides[0] != sides[1] && !sides.contains(&Letters::Ascii);
     if is_mixed && !is_any_unknown {
         return None;
     }
 
-    let is_utf8 = sides.contains(&Script::Utf8) || sides == [Script::Ascii; 2];
-    let label = |name, plain| {
-        if is_utf8 || str::is_ascii(name) {
-            name
-        } else {
-            plain
-        }
-    };
-    let merged = merge_lines(
-        base,
-        ours,
-        theirs,
-        label(labels.ours, "ours"),
-        label(labels.theirs, "theirs"),
-    );
-    let is_garbled = !is_any_unknown && script_of(&merged.content) == Some(Script::Unknown);
-    (!is_garbled).then_some((merged.content, merged.conflicts))
+    let merged = merge_lines(base, ours, theirs, labels.ours, labels.theirs);
+    let is_garbled = !is_any_unknown && letters_in(&merged.content) == Some(Letters::Unknown);
+    (!is_garbled).then_some(merged)
 }
 
 #[derive(PartialEq, Eq)]

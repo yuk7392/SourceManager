@@ -565,7 +565,7 @@ fn merges_follow_the_rules() {
     let cp949 = fs::read(place.path("cp949")).unwrap();
     assert_eq!(
         cp949,
-        b"\xB0\xA1\nx\ny\n<<<<<<< main\n\xB4\xD9\n=======\n\xB3\xAA\n>>>>>>> theirs\n"
+        b"\xB0\xA1\nx\ny\n<<<<<<< main\n\xB4\xD9\n=======\n\xB3\xAA\n>>>>>>> \xBB\xF3\xB4\xEB\n"
     );
     assert!(place.exists("theirs-new") && !place.exists("theirs-deleted"));
     round_trip(&place, "resolve", |repo| {

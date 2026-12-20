@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 
 use crate::store::{CheckReport, Commit, Id, Kind, Op, Ref, RefKind, State, Store, Writer};
-use crate::text::ignore::{IgnoreSet, Verdict};
-use crate::wpath::WPath;
 use crate::{Error, Result, win};
 
 pub fn is_unsettled(_error: &Error) -> bool {
@@ -62,32 +60,4 @@ pub fn ids_with_prefix(store: &Store, kind: Kind, prefix: &str) -> Result<Vec<Id
         .into_iter()
         .filter(|id| id.to_string().starts_with(prefix))
         .collect())
-}
-
-pub fn is_ignored(rules: &IgnoreSet, path: &WPath, is_dir: bool) -> bool {
-    let mut dir = path.parent();
-    while let Some(inside) = dir.filter(|dir| !dir.is_root()) {
-        if rules.check(inside.as_bytes(), true) == Verdict::Ignored {
-            return true;
-        }
-
-        dir = inside.parent();
-    }
-
-    rules.check(path.as_bytes(), is_dir) == Verdict::Ignored
-}
-
-pub fn conflict_marker_lines(content: &[u8]) -> Vec<usize> {
-    let lines: Vec<&[u8]> = content.split(|&byte| byte == b'\n').collect();
-    let is_edge = |line: &[u8]| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> ");
-    if !lines.iter().any(|line| is_edge(line)) {
-        return Vec::new();
-    }
-
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| is_edge(line) || line.trim_ascii_end() == b"=======")
-        .map(|(index, _)| index + 1)
-        .collect()
 }

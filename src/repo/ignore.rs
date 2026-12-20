@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
+use super::Repo;
 use super::transaction::{Plan, steps_to};
-use super::{Repo, pending};
 use crate::text::decode::{Encoding, detect};
 use crate::text::ignore::IgnoreSet;
 use crate::work::{Entry, Listing, Place, Surroundings, list_files};
@@ -79,7 +79,7 @@ impl Repo {
         let still_saved = list_files(transaction.writer(), transaction.head_tree()?)?
             .into_iter()
             .map(|(path, _)| path)
-            .filter(|path| pending::is_ignored(&rules, path, false))
+            .filter(|path| rules.is_ignored(path.as_bytes(), false))
             .collect();
         let outcome = IgnoreOutcome {
             added,

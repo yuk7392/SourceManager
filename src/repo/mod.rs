@@ -190,7 +190,7 @@ impl Reading {
 }
 
 fn real_path(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(|error| Error::at_path(path, &error))
+    win::resolve_root(path).map_err(|error| Error::at_path(path, &error))
 }
 
 fn timestamp() -> Result<Timestamp> {

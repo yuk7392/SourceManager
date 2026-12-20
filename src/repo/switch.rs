@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::branch::refuse_during_merge;
 use super::commit::refuse_large_files;
 use super::transaction::{Plan, steps_to};
-use super::{Repo, branch_mut, find_branch, no_such_branch, pending, tree_of};
+use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
 use crate::store::{Id, Ref, Store};
 use crate::text::ignore::IgnoreSet;
 use crate::work::{IGNORE_FILES, Listing, diff_trees, find_in_tree, read_tree, write_tree};
@@ -114,7 +114,7 @@ fn files_to_leave(store: &Store, listing: &Listing, target: Id) -> Result<BTreeS
     let rules = rules_in_tree(store, target, &new_files)?;
     let mut left = BTreeSet::new();
     for path in new_files {
-        if pending::is_ignored(&rules, path, false) && find_in_tree(store, target, path)?.is_none()
+        if rules.is_ignored(path.as_bytes(), false) && find_in_tree(store, target, path)?.is_none()
         {
             left.insert(path.clone());
         }

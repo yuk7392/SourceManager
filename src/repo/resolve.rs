@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
+use super::Repo;
 use super::restore::summarize;
 use super::selection::Selection;
 use super::transaction::Plan;
-use super::{Repo, pending};
 use crate::store::{FileValue, Ref};
 use crate::text::decode::{Encoding, detect};
+use crate::text::merge::conflict_marker_lines;
 use crate::work::{Step, WorkFile, list_paths};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
@@ -140,7 +141,7 @@ fn refuse_marked_files(paths: &[WPath], read: impl Fn(&WPath) -> Option<Vec<u8>>
             continue;
         }
 
-        let lines: Vec<String> = pending::conflict_marker_lines(&content)
+        let lines: Vec<String> = conflict_marker_lines(&content)
             .iter()
             .map(usize::to_string)
             .collect();

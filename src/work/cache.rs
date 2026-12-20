@@ -190,6 +190,23 @@ pub fn load_cache(folder: &Folder, project: &ProjectId, path: &Path) -> Option<L
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("sm-cache-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     const PROJECT: ProjectId = [7; 16];
 
@@ -234,10 +251,9 @@ mod tests {
 
     #[test]
     fn a_listing_survives_and_damage_is_noticed() {
-        let dir = std::env::temp_dir().join(format!("sm-cache-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let folder = Folder::open(&dir).unwrap();
-        let path = dir.join("cache");
+        let dir = TempDir::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let path = dir.0.join("cache");
         let sample = sample();
         let bytes = pack_cache(&folder, &PROJECT, &sample);
         fs::write(&path, &bytes).unwrap();
@@ -258,6 +274,5 @@ mod tests {
         let mut expected = sample;
         expected.entries[1].file = None;
         assert_eq!(load_cache(&folder, &PROJECT, &path), Some(expected));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
