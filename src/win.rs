@@ -166,6 +166,7 @@ unsafe extern "system" {
         file_system: *mut u16,
         file_system_size: u32,
     ) -> i32;
+    fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, capacity: u32, flags: u32) -> u32;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     fn GetStdHandle(which: u32) -> Handle;
@@ -447,6 +448,30 @@ pub fn retry_on<T>(
             }
             finished => return finished,
         }
+    }
+}
+
+pub fn resolve_root(path: &Path) -> io::Result<PathBuf> {
+    let root = OpenOptions::new()
+        .access_mode(ACCESS_READ_ATTRIBUTES | ACCESS_SYNCHRONIZE)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FLAG_BACKUP_SEMANTICS)
+        .open(verbatim(path)?)?;
+    let mut units = vec![0; 300];
+
+    loop {
+        let length = unsafe {
+            GetFinalPathNameByHandleW(handle_of(&root), units.as_mut_ptr(), units.len() as u32, 0)
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        if length < units.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&units[..length])));
+        }
+
+        units.resize(length, 0);
     }
 }
 
@@ -1121,6 +1146,64 @@ mod tests {
         assert_eq!(plain.len(), entries.len());
     }
 
+    fn make_junction(link: &Path, target: &Path) {
+        let created = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(created.status.success());
+    }
+
+    #[test]
+    fn a_junction_as_the_root_resolves_to_the_folder_behind_it() {
+        let temp = TempDir::new("root");
+        let real = temp.0.join("진짜 폴더");
+        let junction = temp.0.join("junction");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("안의 파일"), b"x").unwrap();
+        make_junction(&junction, &real);
+        let names = |dir: &Path| -> Vec<Vec<u8>> {
+            let entries = list_dir(dir, &mut DirBuffer::new()).unwrap();
+            entries.into_iter().map(|entry| entry.name).collect()
+        };
+        assert!(names(&junction).is_empty());
+
+        let resolved = resolve_root(&junction).unwrap();
+        assert_eq!(resolved, resolve_root(&real).unwrap());
+        assert!(resolved.to_str().unwrap().starts_with(r"\\?\"));
+        assert!(resolved.ends_with("진짜 폴더"));
+        assert_eq!(names(&resolved), ["안의 파일".as_bytes()]);
+        assert_eq!(
+            volume_of(&resolved).unwrap().serial,
+            volume_of(&real).unwrap().serial
+        );
+
+        fs::remove_dir_all(&real).unwrap();
+        assert!(resolve_root(&junction).is_err());
+        fs::remove_dir(&junction).unwrap();
+    }
+
+    #[test]
+    fn long_and_drive_roots_resolve_to_themselves() {
+        let temp = TempDir::new("long-root");
+        let mut deep = resolve_root(&temp.0).unwrap();
+        for _ in 0..5 {
+            deep.push("n".repeat(100));
+        }
+
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(resolve_root(&deep).unwrap(), deep);
+
+        let drive: PathBuf = resolve_root(&temp.0)
+            .unwrap()
+            .components()
+            .take(2)
+            .collect();
+        assert_eq!(resolve_root(&drive).unwrap(), drive);
+    }
+
     #[test]
     fn hard_links_and_junctions_are_visible() {
         let temp = TempDir::new("links");
@@ -1134,13 +1217,7 @@ mod tests {
 
         let junction = temp.0.join("j");
         fs::create_dir(temp.0.join("target")).unwrap();
-        let created = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&junction)
-            .arg(temp.0.join("target"))
-            .output()
-            .unwrap();
-        assert!(created.status.success());
+        make_junction(&junction, &temp.0.join("target"));
         let entries = list_dir(&temp.0, &mut DirBuffer::new()).unwrap();
         let entry = entries.iter().find(|entry| entry.name == b"j").unwrap();
         assert!(entry.is_reparse_point());
