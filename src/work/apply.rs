@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::access::{Access, Shelters};
 use super::dirs::{Place, Surroundings};
 use super::failpoint;
 use super::folder::{Folder, KEPT_ATTRIBUTES, now};
@@ -70,7 +71,7 @@ struct WantedDir {
 
 #[derive(Default)]
 struct DirLog {
-    removed: Vec<WPath>,
+    removed: Vec<(WPath, Option<Access>)>,
     renamed: Vec<(PathBuf, PathBuf)>,
     created: Vec<WPath>,
 }
@@ -81,6 +82,7 @@ pub struct Held<'a> {
     wanted_dirs: Vec<WantedDir>,
     empty_dirs_in_the_way: Vec<WPath>,
     log: DirLog,
+    shelters: Mutex<Vec<Shelters<'a>>>,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,7 @@ impl<'a> Held<'a> {
             wanted_dirs: Vec::new(),
             empty_dirs_in_the_way: Vec::new(),
             log: DirLog::default(),
+            shelters: Mutex::default(),
         };
         held.survey_places(&steps)?;
         let files = hold_files(folder, &steps)?;
@@ -215,6 +218,10 @@ impl<'a> Held<'a> {
         source: &Store,
         new_tmp_path: NewTmpPath,
     ) -> Result<()> {
+        let dirs = wanted
+            .iter()
+            .filter_map(|(item, _)| item.step.path.parent());
+        let shelters = Shelters::make(self.folder, dirs, new_tmp_path)?;
         let has_failed = AtomicBool::new(false);
         let write = |&(item, value): &(&Item, FileValue)| {
             if has_failed.load(Ordering::Relaxed) {
@@ -223,7 +230,8 @@ impl<'a> Held<'a> {
 
             hit(failpoint::PREPARE);
             let path = self.folder.path(&item.step.path);
-            let written = write_new_file(source, &new_tmp_path(), &path, value);
+            let tmp = shelters.tmp_path_for(&item.step.path, new_tmp_path());
+            let written = write_new_file(source, &tmp, &path, value);
             has_failed.fetch_or(written.is_err(), Ordering::Relaxed);
             *lock(&item.new) = Some(written?);
             Ok(())
@@ -232,10 +240,12 @@ impl<'a> Held<'a> {
             .iter()
             .copied()
             .partition(|(_, value)| value.content.size >= WRITTEN_ALONE);
-        parallel_map(&small, write)
+        let written = parallel_map(&small, write)
             .into_iter()
-            .collect::<Result<()>>()?;
-        large.iter().try_for_each(write)
+            .collect::<Result<()>>()
+            .and_then(|()| large.iter().try_for_each(write));
+        lock(&self.shelters).push(shelters);
+        written
     }
 
     pub fn apply(
@@ -362,7 +372,13 @@ impl<'a> Held<'a> {
 
         while let Some((depth, dirs)) = by_depth.pop_last() {
             for dir in dirs.into_iter().filter(|dir| !dir.is_root()) {
-                if needed.contains(&dir) || fs::remove_dir(self.folder.path(&dir)).is_err() {
+                if needed.contains(&dir) {
+                    continue;
+                }
+
+                let path = self.folder.path(&dir);
+                let access = own_access(&path);
+                if fs::remove_dir(&path).is_err() {
                     continue;
                 }
 
@@ -370,7 +386,7 @@ impl<'a> Held<'a> {
                     by_depth.entry(depth - 1).or_default().insert(upper);
                 }
 
-                self.log.removed.push(dir);
+                self.log.removed.push((dir, access));
                 hit(failpoint::DIR_REMOVED);
             }
         }
@@ -393,8 +409,10 @@ impl<'a> Held<'a> {
             }
 
             for dir in found.into_iter().rev() {
-                match fs::remove_dir(self.folder.path(&dir)) {
-                    Ok(()) => self.log.removed.push(dir),
+                let path = self.folder.path(&dir);
+                let access = own_access(&path);
+                match fs::remove_dir(&path) {
+                    Ok(()) => self.log.removed.push((dir, access)),
                     Err(error) if is_gone(&error) => {}
                     Err(error) => return Err(self.at(&dir)(error)),
                 }
@@ -458,13 +476,17 @@ impl<'a> Held<'a> {
                 .map_err(|error| Error::at_path(&wanted, &error))?;
         }
 
-        self.log.removed.sort();
-        for dir in std::mem::take(&mut self.log.removed) {
-            match fs::create_dir(self.folder.path(&dir)) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                    return Err(self.at(&dir)(error));
-                }
-                _ => {}
+        self.log
+            .removed
+            .sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (dir, access) in std::mem::take(&mut self.log.removed) {
+            let path = self.folder.path(&dir);
+            match fs::create_dir(&path) {
+                Ok(()) => access
+                    .map_or(Ok(()), |access| access.put_on(&path))
+                    .map_err(self.at(&dir))?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(self.at(&dir)(error)),
             }
         }
 
@@ -510,6 +532,11 @@ impl Drop for Held<'_> {
             }
         }
     }
+}
+
+fn own_access(dir: &Path) -> Option<Access> {
+    let access = Access::of(dir).ok()?;
+    (!access.is_all_inherited()).then_some(access)
 }
 
 fn write_new_file(store: &Store, tmp: &Path, path: &Path, value: FileValue) -> Result<File> {

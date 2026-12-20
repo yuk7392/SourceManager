@@ -174,6 +174,43 @@ pub fn set_attributes(path: &Path, attributes: u32) {
     sourcemanager::win::set_attributes(path, attributes).unwrap();
 }
 
+pub fn plain(path: &Path) -> String {
+    let text = path.to_str().unwrap();
+    text.trim_start_matches(r"\\?\").to_owned()
+}
+
+pub fn icacls(path: &Path, settings: &[&str]) {
+    let done = std::process::Command::new("icacls")
+        .arg(plain(path))
+        .args(settings)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+pub fn let_others_read(dir: &Path) {
+    icacls(dir, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+}
+
+pub fn keep_to_oneself(dir: &Path) {
+    let grant = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
+    icacls(dir, &["/inheritance:r", "/grant:r", &grant]);
+}
+
+pub fn access_of(path: &Path) -> String {
+    let bytes = sourcemanager::win::access_of(path).unwrap();
+    let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    digits.trim_end_matches('0').to_owned()
+}
+
+pub fn access_of_new_file(dir: &Path) -> String {
+    let path = dir.join("made in place");
+    fs::write(&path, "").unwrap();
+    let access = access_of(&path);
+    fs::remove_file(path).unwrap();
+    access
+}
+
 pub fn odd_name(units: &[u16]) -> PathBuf {
     PathBuf::from(OsString::from_wide(units))
 }

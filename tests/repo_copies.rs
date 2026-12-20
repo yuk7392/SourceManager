@@ -15,11 +15,6 @@ fn clone(copy: &Path, target: &Path) -> Result<CloneOutcome> {
     Repo::clone(copy, target, &mut |_, _, _| {})
 }
 
-fn plain(path: &Path) -> String {
-    let text = path.to_str().unwrap();
-    text.trim_start_matches(r"\\?\").to_owned()
-}
-
 fn join(link: &Path, target: &Path) {
     let made = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])

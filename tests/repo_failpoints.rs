@@ -446,3 +446,70 @@ fn files_edited_after_a_kill_are_named_first() {
     assert_eq!(place.read("only/b/1"), "그 사이에 고침");
     assert_eq!(place.read("only/b/2"), "b2");
 }
+
+fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_in(&path));
+        } else {
+            files.push(path);
+        }
+    }
+
+    files
+}
+
+#[test]
+fn a_kill_leaves_no_file_that_others_can_read() {
+    for is_kept_to_oneself in [true, false] {
+        for point in ["apply-prepare:4", "apply-replacing", "apply-done"] {
+            let place = Place::new("killed-access");
+            set_up(&place, "switch");
+            let_others_read(&place.root);
+            let only = place.path("only");
+            if is_kept_to_oneself {
+                keep_to_oneself(&only);
+            }
+
+            let before = place.picture();
+            let wanted = access_of_new_file(&only);
+            let end = run_child(&place, "switch", &[("SM_FAILPOINT", point)]);
+            assert_eq!(end, End::Died);
+            let tmp = place.root.join(".sm").join("tmp");
+            for path in files_in(&tmp).iter().chain(&files_in(&only)) {
+                let content = fs::read(path).unwrap();
+                if content == b"b1" || content == b"b2" {
+                    assert!(access_of(path) == wanted, "{point} {path:?}");
+                }
+            }
+
+            let mut items = fs::read_dir(&tmp).unwrap();
+            let has_dirs = items.any(|item| item.unwrap().path().is_dir());
+            assert_eq!(has_dirs, is_kept_to_oneself, "{point}");
+            place.repo().undo(false).unwrap();
+            assert_same(&place.picture(), &before, point);
+            place.repo().create_branch("next", None).unwrap();
+            assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "{point}");
+        }
+    }
+}
+
+#[test]
+fn putting_back_keeps_the_access_of_folders() {
+    let place = Place::new("failed-access");
+    set_up(&place, "switch");
+    let_others_read(&place.root);
+    let dir = place.path("only/on");
+    keep_to_oneself(&dir);
+    let access = access_of(&dir);
+    let before = place.picture();
+    let end = run_child(&place, "switch", &[("SM_PLACE_FAILS", "1")]);
+    assert!(matches!(end, End::Refused(_)), "{end:?}");
+    assert_same(&place.picture(), &before, "put back");
+    assert!(access_of(&dir) == access);
+    let wanted = access_of_new_file(&dir);
+    assert!(access_of(&dir.join("main")) == wanted);
+    assert!(wanted != access_of_new_file(&place.root));
+}

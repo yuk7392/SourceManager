@@ -56,6 +56,7 @@ const ERROR_SECTOR_NOT_FOUND: i32 = 27;
 const ERROR_READ_FAULT: i32 = 30;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const ERROR_INVALID_LEVEL: i32 = 124;
 const ERROR_IO_DEVICE: i32 = 1117;
 
@@ -64,6 +65,8 @@ const ACCESS_READ_ATTRIBUTES: u32 = 0x80;
 const ACCESS_WRITE_ATTRIBUTES: u32 = 0x100;
 pub const ACCESS_DELETE: u32 = 0x1_0000;
 const ACCESS_SYNCHRONIZE: u32 = 0x10_0000;
+const ACCESS_READ_CONTROL: u32 = 0x2_0000;
+const ACCESS_WRITE_DAC: u32 = 0x4_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 
@@ -86,6 +89,8 @@ const RENAME_IGNORE_READONLY: u32 = 0x40;
 const DISPOSITION_DELETE: u32 = 0x1;
 const DISPOSITION_POSIX: u32 = 0x2;
 const DISPOSITION_IGNORE_READONLY: u32 = 0x10;
+
+const ACCESS_LIST_ONLY: u32 = 0x4;
 
 const ENTRY_HEADER: usize = 104;
 const REMOTE_PROTOCOL_INFO_SIZE: usize = 116;
@@ -126,6 +131,18 @@ struct SystemTimeOfDay {
     reserved: u32,
     boot_time_bias: u64,
     sleep_time_bias: u64,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetKernelObjectSecurity(
+        object: Handle,
+        parts: u32,
+        descriptor: *mut c_void,
+        size: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn SetKernelObjectSecurity(object: Handle, parts: u32, descriptor: *const c_void) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -829,6 +846,61 @@ pub fn set_open_file_attributes(file: &File, attributes: u32) -> io::Result<()> 
             CLASS_BASIC,
             (&raw const basic).cast(),
             size_of::<BasicInfo>() as u32,
+        )
+    })
+}
+
+fn open_for_access(path: &Path, access: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access | ACCESS_SYNCHRONIZE)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT)
+        .open(verbatim(path)?)
+}
+
+pub fn access_of(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_for_access(path, ACCESS_READ_CONTROL)?;
+    let mut words = vec![0u64; 64];
+    loop {
+        let mut needed = 0;
+        let read = checked(unsafe {
+            GetKernelObjectSecurity(
+                handle_of(&file),
+                ACCESS_LIST_ONLY,
+                words.as_mut_ptr().cast(),
+                size_of_val(&words[..]) as u32,
+                &mut needed,
+            )
+        });
+        let needed = needed as usize;
+        match read {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER)
+                    && needed > size_of_val(&words[..]) =>
+            {
+                words.resize(needed.div_ceil(size_of::<u64>()), 0);
+            }
+            Err(error) => return Err(error),
+            Ok(()) => return Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect()),
+        }
+    }
+}
+
+pub fn set_access(path: &Path, descriptor: &[u8]) -> io::Result<()> {
+    let file = open_for_access(path, ACCESS_READ_CONTROL | ACCESS_WRITE_DAC)?;
+    let descriptor: Vec<u64> = descriptor
+        .chunks(size_of::<u64>())
+        .map(|chunk| {
+            let mut word = [0; size_of::<u64>()];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(word)
+        })
+        .collect();
+    checked(unsafe {
+        SetKernelObjectSecurity(
+            handle_of(&file),
+            ACCESS_LIST_ONLY,
+            descriptor.as_ptr().cast(),
         )
     })
 }
