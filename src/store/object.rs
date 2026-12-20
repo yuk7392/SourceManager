@@ -930,4 +930,41 @@ mod tests {
             assert!(tree.encode().is_err(), "{names:?}");
         }
     }
+
+    #[test]
+    fn a_folder_may_share_its_name_with_a_file_after_it() {
+        let folder = |name: &str| FileChange::of_folder_name(path(name));
+        let file = |name: &str| FileChange {
+            after: Some(FileValue {
+                content: blob(1),
+                attributes: 0,
+            }),
+            ..folder(name)
+        };
+        let is_accepted = |changes: Vec<FileChange>| {
+            let op = Op {
+                previous: Id([1; 32]),
+                kind: OpKind::Normal,
+                time: time(),
+                command: "switch".into(),
+                message: String::new(),
+                state_before: Id([2; 32]),
+                state_after: Id([3; 32]),
+                target: Id::NONE,
+                below: Id::NONE,
+                redo_below: Id::NONE,
+                changes,
+            };
+            op.encode().is_ok()
+        };
+        assert!(is_accepted(vec![folder("a"), file("a"), folder("b")]));
+        for changes in [
+            vec![file("a"), folder("a")],
+            vec![file("a"), file("a")],
+            vec![folder("a"), folder("a")],
+            vec![folder("b"), file("a")],
+        ] {
+            assert!(!is_accepted(changes));
+        }
+    }
 }
