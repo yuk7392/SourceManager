@@ -1,10 +1,12 @@
+use std::collections::HashSet;
+
 use sourcemanager::Result;
 use sourcemanager::repo::{
     Change, ChangeKind, ConflictStatus, Interrupted, MergeStatus, Repo, Status,
 };
 use sourcemanager::text::json::Json;
 use sourcemanager::win::show_path;
-use sourcemanager::wpath::quote_for_shell;
+use sourcemanager::wpath::{WPath, quote_for_shell};
 
 use crate::arguments::{Arguments, JSON};
 use crate::command::{Command, Ending, Group, Takes, open_repo};
@@ -162,13 +164,10 @@ fn show_changes(screen: &mut Screen, repo: &Repo, status: &Status) {
 }
 
 fn without_conflicts(changes: &[Change], merge: &MergeStatus) -> Vec<Change> {
-    let is_conflict = |change: &&Change| {
-        let mut conflicts = merge.conflicts.iter();
-        conflicts.any(|conflict| conflict.path == change.path)
-    };
+    let conflicts: HashSet<&WPath> = merge.conflicts.iter().map(|one| &one.path).collect();
     changes
         .iter()
-        .filter(|change| !is_conflict(change))
+        .filter(|change| !conflicts.contains(&change.path))
         .cloned()
         .collect()
 }

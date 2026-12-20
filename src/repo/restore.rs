@@ -4,7 +4,7 @@ use super::branch::say_where_shelved;
 use super::names::find_commit;
 use super::selection::Selection;
 use super::transaction::{Plan, steps_to};
-use super::{Change, Repo, theirs_tree, tree_of};
+use super::{Change, Repo, dirs_above, theirs_tree, tree_of};
 use crate::store::Ref;
 use crate::work::{Listing, Step, list_files};
 use crate::wpath::WPath;
@@ -57,8 +57,9 @@ impl Repo {
         }
 
         let wanted = fit_names(&survey.listing, &selection, wanted);
+        let dirs = dirs_above(wanted.keys());
         transaction.store_changed(&mut survey, |path| {
-            wanted.contains_key(path) || wanted.keys().any(|inside| inside.is_inside(path))
+            wanted.contains_key(path) || dirs.contains(path)
         })?;
         let mut steps = steps_to(&survey.listing, wanted);
         keep_attributes_of_renamed(&mut steps);
