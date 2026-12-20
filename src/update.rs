@@ -187,6 +187,7 @@ fn unchanged(reason: impl fmt::Display) -> Error {
 }
 
 const HELD_FILE_PATIENCE: Duration = Duration::from_secs(2);
+const VANISHING_LOCK_PATIENCE: Duration = Duration::from_millis(300);
 
 fn while_held<T>(codes: &[i32], action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     win::retry_on(codes, HELD_FILE_PATIENCE, action)
@@ -266,14 +267,18 @@ impl Target {
         let mut name = OsString::from_wide(&self.name);
         name.push(".update-lock");
 
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .access_mode(win::GENERIC_WRITE | win::ACCESS_DELETE)
-            .share_mode(0)
-            .custom_flags(win::FLAG_DELETE_ON_CLOSE)
-            .open(self.folder.join(name))
+        let path = self.folder.join(name);
+
+        win::retry_on(&[ERROR_ACCESS_DENIED], VANISHING_LOCK_PATIENCE, || {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .access_mode(win::GENERIC_WRITE | win::ACCESS_DELETE)
+                .share_mode(0)
+                .custom_flags(win::FLAG_DELETE_ON_CLOSE)
+                .open(&path)
+        })
     }
 
     fn lock_failure(&self, newer: Version, error: &io::Error) -> Error {
@@ -1893,6 +1898,60 @@ mod tests {
             let mut later = setup(&server);
             later.current = version("0.2.0");
             update_program(&later, &program).unwrap();
+            assert_eq!(folder.names(), ["sm.exe"]);
+        }
+    }
+
+    #[test]
+    fn a_lock_file_on_its_way_out_is_waited_for() {
+        let (folder, program) = Folder::with_program();
+        let target = Target::locate(&program).unwrap();
+        let open = |flags: u32| {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .access_mode(win::GENERIC_WRITE | win::ACCESS_DELETE)
+                .share_mode(win::SHARE_ALL)
+                .custom_flags(flags)
+                .open(folder.0.join("sm.exe.update-lock"))
+                .unwrap()
+        };
+        let reader = open(0);
+        drop(open(win::FLAG_DELETE_ON_CLOSE));
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(reader);
+        });
+        let lock = target.lock();
+        closing.join().unwrap();
+        assert!(lock.is_ok(), "{lock:?}");
+        drop(lock);
+        assert_eq!(folder.names(), ["sm.exe"]);
+    }
+
+    #[test]
+    fn a_readonly_program_is_replaced_and_its_old_file_removed() {
+        for hard_links in [true, false] {
+            let new = new_program("sm 0.2.0");
+            let server = Server::offering("0.2.0", new.clone());
+            let (folder, program) = Folder::with_program();
+            win::set_attributes(&program, win::ATTRIBUTE_READONLY).unwrap();
+            let mut setup = setup(&server);
+            setup.hard_links = hard_links;
+            let outcome = update_program(&setup, &program).unwrap();
+            assert!(
+                matches!(outcome, Outcome::Updated { old_file: None, .. }),
+                "{hard_links} {outcome:?}"
+            );
+            assert_eq!(fs::read(&program).unwrap(), new);
+            assert_eq!(folder.names(), ["sm.exe"]);
+
+            let leftover = folder.0.join("sm.exe.old-0123456789abcdef.exe");
+            fs::write(&leftover, b"x").unwrap();
+            win::set_attributes(&leftover, win::ATTRIBUTE_READONLY).unwrap();
+            setup.current = version("0.2.0");
+            update_program(&setup, &program).unwrap();
             assert_eq!(folder.names(), ["sm.exe"]);
         }
     }
