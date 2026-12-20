@@ -14,8 +14,19 @@ use sourcemanager::store::Id;
 use sourcemanager::store::failpoint as store_points;
 use sourcemanager::work::failpoint as work_points;
 
-const COMMANDS: [&str; 9] = [
-    "commit", "switch", "restore", "merge", "forward", "resolve", "ignore", "undo", "redo",
+const COMMANDS: [&str; 12] = [
+    "commit",
+    "switch",
+    "restore",
+    "merge",
+    "forward",
+    "resolve",
+    "ignore",
+    "undo",
+    "redo",
+    "branch",
+    "branch -D",
+    "switch -c",
 ];
 
 fn set_up(place: &Place, command: &str) {
@@ -88,6 +99,9 @@ fn run(repo: &Repo, command: &str) -> Result<()> {
         "ignore" => repo.ignore(&["*.tmp"]).map(drop),
         "undo" => repo.undo(false).map(drop),
         "redo" => repo.redo(false).map(drop),
+        "branch" => repo.create_branch("c", None).map(drop),
+        "branch -D" => repo.delete_branch("b", true).map(drop),
+        "switch -c" => repo.switch_to_new("c"),
         "clone" => {
             let folder = repo.root().parent().unwrap();
             let copy = folder.join("usb").join("project");
@@ -256,7 +270,8 @@ fn kill_everywhere(command: &str) {
         }
     }
 
-    let least = if command == "commit" { 5 } else { 12 };
+    let is_folder_left_alone = command == "commit" || COMMANDS[9..].contains(&command);
+    let least = if is_folder_left_alone { 5 } else { 12 };
     assert!(deaths >= least, "{command}: {deaths}");
 }
 
@@ -306,6 +321,21 @@ fn killed_redo_recovers() {
 }
 
 #[test]
+fn killed_branch_creation_recovers() {
+    kill_everywhere(COMMANDS[9]);
+}
+
+#[test]
+fn killed_branch_deletion_recovers() {
+    kill_everywhere(COMMANDS[10]);
+}
+
+#[test]
+fn killed_switch_to_a_new_branch_recovers() {
+    kill_everywhere(COMMANDS[11]);
+}
+
+#[test]
 fn a_killed_undo_of_a_killed_command_recovers() {
     let mut deaths = 0;
     for command in ["switch", "undo"] {
@@ -334,7 +364,7 @@ fn a_killed_undo_of_a_killed_command_recovers() {
 
 #[test]
 fn a_failure_in_the_middle_is_put_back() {
-    for command in &COMMANDS[1..] {
+    for command in &COMMANDS[1..9] {
         for count in ["1", "2", "3"] {
             let place = Place::new(&format!("failed-{command}"));
             set_up(&place, command);
@@ -360,7 +390,7 @@ fn a_failure_in_the_middle_is_put_back() {
 #[test]
 fn dying_while_putting_back_recovers() {
     let mut deaths = 0;
-    for command in &COMMANDS[1..] {
+    for command in &COMMANDS[1..9] {
         let model = pictures_of(command);
         for count in ["1", "3"] {
             for point in ["apply-restoring", "apply-restoring:2", "apply-restoring:3"] {

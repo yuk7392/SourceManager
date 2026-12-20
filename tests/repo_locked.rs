@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use repo_support::*;
 use sourcemanager::Result;
-use sourcemanager::repo::{Plan, Repo, Resolution, steps_to};
+use sourcemanager::repo::{CommitOptions, Plan, Repo, Resolution, steps_to};
 use sourcemanager::store::{FileValue, Id, Writer};
 use sourcemanager::work::{Folder, FolderGoals, Held, Step};
 use sourcemanager::wpath::WPath;
@@ -604,4 +604,105 @@ fn a_long_list_of_files_is_cut_short() {
     assert_eq!(refused.matches("\n  dir/").count(), 10, "{refused}");
     assert!(refused.ends_with("\n  그 밖에 2개"), "{refused}");
     drop(locks);
+}
+
+#[test]
+fn a_locked_file_stops_every_command_that_replaces_it() {
+    type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&Repo) -> Result<()>);
+    let cases: [Case; 6] = [
+        ("restore", "dir/03", &|repo| {
+            repo.restore(&[wpath("dir")], Some("b")).map(drop)
+        }),
+        ("merge", "dir/03", &|repo| repo.merge("b", None).map(drop)),
+        ("ignore", ".smignore", &|repo| {
+            repo.ignore(&["*.tmp"]).map(drop)
+        }),
+        ("undo", "dir/03", &|repo| repo.undo(false).map(drop)),
+        ("redo", "dir/03", &|repo| repo.redo(false).map(drop)),
+        ("resolve", "dir/03", &|repo| {
+            repo.resolve(&[wpath("")], Resolution::Theirs).map(drop)
+        }),
+    ];
+    for (name, locked, run) in cases {
+        let place = two_branches(&format!("locked-{name}"));
+        place.write(".smignore", "*.log\n");
+        if name == "resolve" {
+            place.write("dir/03", "mine");
+        }
+
+        place.commit("rules");
+        match name {
+            "undo" => drop(place.repo().switch("b", false).unwrap()),
+            "redo" => {
+                place.repo().switch("b", false).unwrap();
+                place.repo().undo(false).unwrap();
+            }
+            "resolve" => drop(place.repo().merge("b", None).unwrap()),
+            _ => {}
+        }
+
+        let before = place.picture();
+        let head = place.head_op();
+        for share in [SHARE_READ, 0] {
+            let lock = open_sharing(&place, locked, share);
+            let refused = run(&place.repo()).unwrap_err().message;
+            assert!(
+                refused.contains(&format!("\n  {locked}")),
+                "{name}: {refused}"
+            );
+            drop(lock);
+            assert_same(&place.picture(), &before, name);
+            assert_eq!(place.head_op(), head, "{name}");
+            assert!(place.repo().status().unwrap().interrupted.is_none());
+        }
+
+        run(&place.repo()).unwrap();
+        assert!(place.head_op() != head, "{name}");
+        place.assert_sound();
+    }
+}
+
+#[test]
+fn no_command_runs_beside_another() {
+    type Command<'a> = (&'a str, &'a dyn Fn(&Repo) -> Result<()>);
+    let commands: [Command; 12] = [
+        ("commit", &|repo| {
+            let options = CommitOptions {
+                message: "안 됨".into(),
+                ..CommitOptions::default()
+            };
+            repo.commit(&options).map(drop)
+        }),
+        ("restore", &|repo| {
+            repo.restore(&[wpath("")], None).map(drop)
+        }),
+        ("switch", &|repo| repo.switch("b", false).map(drop)),
+        ("switch -c", &|repo| repo.switch_to_new("c")),
+        ("branch", &|repo| repo.create_branch("c", None).map(drop)),
+        ("branch -d", &|repo| {
+            repo.delete_branch("b", false).map(drop)
+        }),
+        ("branch -D", &|repo| repo.delete_branch("b", true).map(drop)),
+        ("merge", &|repo| repo.merge("b", None).map(drop)),
+        ("resolve", &|repo| {
+            repo.resolve(&[wpath("")], Resolution::Ours).map(drop)
+        }),
+        ("ignore", &|repo| repo.ignore(&["*.tmp"]).map(drop)),
+        ("undo", &|repo| repo.undo(true).map(drop)),
+        ("redo", &|repo| repo.redo(true).map(drop)),
+    ];
+    let place = two_branches("beside");
+    place.write("dir/03", "unsaved");
+    let before = place.picture();
+    let head = place.head_op();
+    let transaction = place.repo().begin().unwrap();
+    for (name, run) in commands {
+        let refused = run(&place.repo()).unwrap_err().message;
+        assert!(refused.contains("실행 중"), "{name}: {refused}");
+        assert_same(&place.picture(), &before, name);
+        assert_eq!(place.head_op(), head, "{name}");
+    }
+
+    drop(transaction);
+    place.assert_sound();
 }
