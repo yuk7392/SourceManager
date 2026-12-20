@@ -490,3 +490,65 @@ fn taking_back_leaves_what_others_put_in_the_place() {
     assert_eq!(place.read("a"), "mine");
     assert!(!place.path("dir").exists());
 }
+
+fn renaming(place: &Place, writer: &Writer, then: impl FnOnce(&mut Held)) {
+    place.write("dir/k.log", "k");
+    let folder = Folder::open(&place.root).unwrap();
+    let content = writer.put_file(&mut "theirs".as_bytes()).unwrap();
+    let steps = ["Dir/new", "made/new"].map(|name| Step {
+        path: wpath(name),
+        before: None,
+        after: Some(FileValue {
+            content,
+            attributes: 0,
+        }),
+    });
+    let mut held = Held::hold(&folder, steps.into(), &FolderGoals::default()).unwrap();
+    held.prepare(writer, &|| writer.new_tmp_path()).unwrap();
+    held.apply(writer, &|| writer.new_tmp_path()).unwrap();
+    then(&mut held);
+}
+
+#[test]
+fn putting_a_folder_name_back_waits_for_a_file_open_inside() {
+    let place = Place::new("locked-name");
+    let writer = Writer::open(&place.root.join(".sm")).unwrap();
+    renaming(&place, &writer, |held| {
+        let open = open_sharing(&place, "Dir/k.log", SHARE_READ);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                drop(open);
+            });
+            held.restore(&writer, &|| writer.new_tmp_path()).unwrap();
+        });
+        assert!(place.exists("dir/k.log") && !place.path("made").exists());
+    });
+}
+
+#[test]
+fn a_folder_that_cannot_be_removed_is_not_called_put_back() {
+    const FOLDERS_TOO: u32 = 0x0200_0000;
+    let place = Place::new("locked-folder");
+    let writer = Writer::open(&place.root.join(".sm")).unwrap();
+    renaming(&place, &writer, |held| {
+        let open = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .custom_flags(FOLDERS_TOO)
+            .open(place.path("made"))
+            .unwrap();
+        let refused = held.restore(&writer, &|| writer.new_tmp_path());
+        assert!(refused.unwrap_err().message.contains("made"));
+        drop(open);
+    });
+
+    let place = Place::new("locked-folder-filled");
+    let writer = Writer::open(&place.root.join(".sm")).unwrap();
+    renaming(&place, &writer, |held| {
+        place.write("made/mine", "mine");
+        held.restore(&writer, &|| writer.new_tmp_path()).unwrap();
+        assert_eq!(place.read("made/mine"), "mine");
+        assert!(place.exists("dir/k.log"));
+    });
+}

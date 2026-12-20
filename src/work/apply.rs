@@ -645,13 +645,15 @@ impl<'a> Held<'a> {
                 Ok(())
             },
         )?;
-        for dir in self.log.created.drain(..).rev() {
-            let _ = fs::remove_dir(self.folder.path(&dir));
+        while let Some(dir) = self.log.created.pop() {
+            remove_made_dir(&self.folder.path(&dir)).map_err(self.at(&dir))?;
         }
 
         while let Some((present, wanted)) = self.log.renamed.pop() {
-            win::rename_path(&wanted, &present, false)
-                .map_err(|error| Error::at_path(&wanted, &error))?;
+            win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
+                win::rename_path(&wanted, &present, false)
+            })
+            .map_err(|error| Error::at_path(&wanted, &error))?;
             hit(failpoint::RESTORING);
         }
 
@@ -698,8 +700,8 @@ impl<'a> Held<'a> {
             }
         }
 
-        for dir in self.log.created.drain(..).rev() {
-            let _ = fs::remove_dir(self.folder.path(&dir));
+        while let Some(dir) = self.log.created.pop() {
+            let _ = remove_made_dir(&self.folder.path(&dir));
         }
     }
 
@@ -725,6 +727,13 @@ impl Drop for Held<'_> {
                 let _ = win::delete_open_file(&file);
             }
         }
+    }
+}
+
+fn remove_made_dir(path: &Path) -> io::Result<()> {
+    match win::retry_on(&HELD_BY_OTHERS, PATIENCE, || fs::remove_dir(path)) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty || is_gone(&error) => Ok(()),
+        removed => removed,
     }
 }
 
