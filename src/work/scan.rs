@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::Scope;
 use std::time::Duration;
 
@@ -58,37 +58,26 @@ struct Found {
     ignored: Ignored,
 }
 
-pub struct TrackedNames<'a> {
-    list: Box<dyn Fn() -> Vec<Vec<u16>> + 'a>,
-    folded: OnceLock<Vec<Vec<u16>>>,
+pub struct TrackedNames {
+    folded: Vec<Vec<u16>>,
 }
 
-impl<'a> TrackedNames<'a> {
-    pub fn new(list: impl Fn() -> Vec<Vec<u16>> + 'a) -> Self {
-        Self {
-            list: Box::new(list),
-            folded: OnceLock::new(),
-        }
-    }
-
-    fn folded(&self) -> &[Vec<u16>] {
-        self.folded.get_or_init(|| {
-            let mut names = (self.list)();
-            names.sort_unstable();
-            names
-        })
+impl TrackedNames {
+    pub fn new<'a>(paths: impl Iterator<Item = &'a WPath>) -> Self {
+        let mut folded: Vec<Vec<u16>> = paths.map(WPath::fold).collect();
+        folded.sort_unstable();
+        Self { folded }
     }
 
     fn contains(&self, path: &WPath) -> bool {
-        self.folded().binary_search(&path.fold()).is_ok()
+        self.folded.binary_search(&path.fold()).is_ok()
     }
 
     fn has_inside(&self, dir: &WPath) -> bool {
         let mut prefix = dir.fold();
         prefix.push(wpath::SEPARATOR as u16);
-        let names = self.folded();
-        let first = names.partition_point(|name| *name < prefix);
-        names
+        let first = self.folded.partition_point(|name| *name < prefix);
+        self.folded
             .get(first)
             .is_some_and(|name| name.starts_with(&prefix))
     }

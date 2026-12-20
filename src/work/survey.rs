@@ -65,13 +65,10 @@ impl Surveying {
             others.append(&mut list_files(store, other)?);
         }
 
-        let tracked = TrackedNames::new(|| {
-            let heads = listing.entries.iter().filter(|entry| entry.head.is_some());
-            let others = others.iter().map(|(path, _)| path.fold());
-            heads.map(|entry| entry.path.fold()).chain(others).collect()
-        });
+        let heads = listing.entries.iter().filter(|entry| entry.head.is_some());
+        let others = others.iter().map(|(path, _)| path);
+        let tracked = TrackedNames::new(heads.map(|entry| &entry.path).chain(others));
         let found = self.scanning.finish(&tracked)?;
-        drop(tracked);
 
         let known_files = listing
             .entries
