@@ -82,11 +82,11 @@ pub fn check() -> Result<Check> {
     Ok(setup.compare(release.as_ref()))
 }
 
-pub fn update() -> Result<Outcome> {
+pub fn update(progress: &mut dyn FnMut(u64, u64)) -> Result<Outcome> {
     let program = std::env::current_exe()
         .map_err(|error| failed_io("실행 중인 프로그램의 위치를 알 수 없습니다", &error))?;
 
-    update_program(&Setup::shipped(), &program)
+    update_program(&Setup::shipped(), &program, progress)
 }
 
 struct Limits {
@@ -134,7 +134,11 @@ impl Setup {
     }
 }
 
-fn update_program(setup: &Setup, program: &Path) -> Result<Outcome> {
+fn update_program(
+    setup: &Setup,
+    program: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Outcome> {
     let target = Target::locate(program)?;
     let lock = target.lock();
     if lock.is_ok() {
@@ -152,7 +156,7 @@ fn update_program(setup: &Setup, program: &Path) -> Result<Outcome> {
     let _lock = lock.map_err(|error| target.lock_failure(to, &error))?;
     let asset = release.asset(setup.file.size)?;
     let new_file = Scratch::new(target.sibling("new", "tmp"));
-    download(setup, &asset, &new_file.path)?;
+    download(setup, &asset, &new_file.path, progress)?;
     reached("downloaded");
 
     let held = verify(&asset, &new_file.path)?;
@@ -504,9 +508,15 @@ fn unexpected_status(status: u32) -> Error {
     Error::new(ErrorKind::Io, format!("{reason} (HTTP {status})."))
 }
 
-fn download(setup: &Setup, asset: &Asset, path: &Path) -> Result<()> {
+fn download(
+    setup: &Setup,
+    asset: &Asset,
+    path: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
     let write_failure =
         |error: io::Error| unchanged(format!("새 프로그램을 저장하지 못했습니다: {error}"));
+    progress(0, asset.size);
     let response = Response::open(&asset.url, setup.plain_http, &setup.file)?;
     if response.status != 200 {
         return Err(unexpected_status(response.status));
@@ -528,6 +538,7 @@ fn download(setup: &Setup, asset: &Asset, path: &Path) -> Result<()> {
         }
 
         file.write_all(&part).map_err(write_failure)?;
+        progress(received, asset.size);
         reached("receiving");
     }
 
@@ -1298,11 +1309,15 @@ mod tests {
         Version::parse(text).unwrap()
     }
 
+    fn run_update(setup: &Setup, program: &Path) -> Result<Outcome> {
+        update_program(setup, program, &mut |_, _| {})
+    }
+
     #[track_caller]
     fn assert_refused(setup: &Setup, expected: &str) {
         let (folder, program) = Folder::with_program();
         let started = Instant::now();
-        let error = update_program(setup, &program).unwrap_err();
+        let error = run_update(setup, &program).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(fs::read(&program).unwrap(), OLD_PROGRAM);
@@ -1457,7 +1472,7 @@ mod tests {
             let mut setup = setup(&server);
             setup.hard_links = hard_links;
             assert_eq!(
-                update_program(&setup, &target).unwrap(),
+                run_update(&setup, &target).unwrap(),
                 Outcome::Updated {
                     from: version("0.1.0"),
                     to: version("0.2.0"),
@@ -1470,10 +1485,26 @@ mod tests {
     }
 
     #[test]
+    fn progress_runs_from_nothing_to_the_whole_file() {
+        let new = new_program("sm 0.2.0");
+        let total = new.len() as u64;
+        let server = Server::offering("0.2.0", new);
+        let (_folder, program) = Folder::with_program();
+        let mut seen = Vec::new();
+        update_program(&setup(&server), &program, &mut |received, whole| {
+            seen.push((received, whole));
+        })
+        .unwrap();
+        assert_eq!(seen.first(), Some(&(0, total)));
+        assert_eq!(seen.last(), Some(&(total, total)));
+        assert!(seen.len() > 2 && seen.is_sorted_by(|before, after| before.0 < after.0));
+    }
+
+    #[test]
     fn requests_carry_only_the_user_agent() {
         let server = Server::offering("0.2.0", new_program("sm 0.2.0"));
         let (_folder, program) = Folder::with_program();
-        update_program(&setup(&server), &program).unwrap();
+        run_update(&setup(&server), &program).unwrap();
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         for request in requests.iter() {
@@ -1499,7 +1530,7 @@ mod tests {
             };
             assert_eq!(expected.newer(), None);
             assert_eq!(
-                update_program(&setup(&server), &program).unwrap(),
+                run_update(&setup(&server), &program).unwrap(),
                 Outcome::NothingNewer(expected)
             );
             assert_eq!(server.file_requests(), 0);
@@ -1508,7 +1539,7 @@ mod tests {
 
         let server = Server::replying(Reply::Body(404, b"{}".to_vec()));
         let (_folder, program) = Folder::with_program();
-        let outcome = update_program(&setup(&server), &program).unwrap();
+        let outcome = run_update(&setup(&server), &program).unwrap();
         let Outcome::NothingNewer(check) = outcome else {
             panic!("{outcome:?}");
         };
@@ -1634,7 +1665,7 @@ mod tests {
             assert!(output.status.success());
         };
         change_permission(&["/deny", "*S-1-1-0:(WD,AD)"]);
-        let result = update_program(&setup(&server), &program);
+        let result = run_update(&setup(&server), &program);
         change_permission(&["/remove:d", "*S-1-1-0"]);
         let error = result.unwrap_err();
         assert!(error.message.contains("쓸 권한이 없습니다"), "{error}");
@@ -1653,7 +1684,7 @@ mod tests {
             .share_mode(1)
             .open(&program)
             .unwrap();
-        let error = update_program(&setup(&server), &program).unwrap_err();
+        let error = run_update(&setup(&server), &program).unwrap_err();
         assert!(error.message.contains("바꾸지 못했습니다"), "{error}");
         assert!(error.message.contains("그대로입니다"), "{error}");
         drop(held);
@@ -1692,7 +1723,7 @@ mod tests {
             fs::write(folder.0.join(name), b"x").unwrap();
         }
 
-        update_program(&setup(&server), &program).unwrap();
+        run_update(&setup(&server), &program).unwrap();
         let mut expected: Vec<&str> = kept.to_vec();
         expected.push("sm.exe");
         expected.sort();
@@ -1718,7 +1749,7 @@ mod tests {
             requests: Arc::default(),
         });
         setup.hard_links = std::env::var(TWO_STEPS).is_err();
-        match update_program(&setup, &std::env::current_exe().unwrap()) {
+        match run_update(&setup, &std::env::current_exe().unwrap()) {
             Ok(outcome) => println!("\nRESULT {outcome:?}"),
             Err(error) => println!("\nRESULT {error}"),
         }
@@ -1838,7 +1869,7 @@ mod tests {
         let latest = Server::offering("0.2.0", new);
         let mut setup = setup(&latest);
         setup.current = version("0.2.0");
-        update_program(&setup, &program).unwrap();
+        run_update(&setup, &program).unwrap();
         assert_eq!(folder.names(), ["sm.exe"]);
     }
 
@@ -1886,7 +1917,7 @@ mod tests {
 
             let mut later = setup(&server);
             later.current = version("0.2.0");
-            update_program(&later, &program).unwrap();
+            run_update(&later, &program).unwrap();
             assert_eq!(fs::read(&program).unwrap(), new, "{stage}");
             assert_eq!(folder.names(), ["sm.exe"], "{stage}");
         }
@@ -1918,7 +1949,7 @@ mod tests {
             assert_eq!(fs::read(&program).unwrap(), new);
             let mut later = setup(&server);
             later.current = version("0.2.0");
-            update_program(&later, &program).unwrap();
+            run_update(&later, &program).unwrap();
             assert_eq!(folder.names(), ["sm.exe"]);
         }
     }
@@ -1960,7 +1991,7 @@ mod tests {
             win::set_attributes(&program, win::ATTRIBUTE_READONLY).unwrap();
             let mut setup = setup(&server);
             setup.hard_links = hard_links;
-            let outcome = update_program(&setup, &program).unwrap();
+            let outcome = run_update(&setup, &program).unwrap();
             assert!(
                 matches!(outcome, Outcome::Updated { old_file: None, .. }),
                 "{hard_links} {outcome:?}"
@@ -1972,7 +2003,7 @@ mod tests {
             fs::write(&leftover, b"x").unwrap();
             win::set_attributes(&leftover, win::ATTRIBUTE_READONLY).unwrap();
             setup.current = version("0.2.0");
-            update_program(&setup, &program).unwrap();
+            run_update(&setup, &program).unwrap();
             assert_eq!(folder.names(), ["sm.exe"]);
         }
     }
@@ -1989,7 +2020,7 @@ mod tests {
             assert!(output.read_line(&mut line).unwrap() > 0);
         }
 
-        let error = update_program(&setup(&server), &program).unwrap_err();
+        let error = run_update(&setup(&server), &program).unwrap_err();
         first.kill().unwrap();
         first.wait().unwrap();
         assert!(error.message.contains("다른 업데이트가 진행 중"), "{error}");
