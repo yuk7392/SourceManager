@@ -375,17 +375,15 @@ fn explain_unsettled(error: Error) -> Error {
     )
 }
 
-pub fn changes_of(steps: &[Step]) -> Vec<FileChange> {
-    let mut changes: Vec<FileChange> = steps
+fn changes_of(steps: &[Step]) -> Vec<FileChange> {
+    steps
         .iter()
         .map(|step| FileChange {
             path: step.path.clone(),
             before: step.before_value(),
             after: step.after,
         })
-        .collect();
-    changes.sort_by(|left, right| left.path.cmp(&right.path));
-    changes
+        .collect()
 }
 
 pub fn steps_to(

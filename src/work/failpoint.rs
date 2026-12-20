@@ -28,6 +28,7 @@ pub fn place_fails() -> bool {
     })
 }
 
+#[cfg(feature = "failpoints")]
 pub fn names() -> &'static [&'static str] {
     &[
         PREPARE,

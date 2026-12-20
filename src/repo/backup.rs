@@ -70,7 +70,7 @@ impl Repo {
         refuse_other_files(&place)?;
         let survey = self.survey_unsaved(&reading)?;
         let mut mirror = reading.store.mirror_to(&place.join(STORE_DIR))?;
-        let is_new = mirror.previous().is_none();
+        let is_new = mirror.is_new();
         let copied_bytes = mirror.copy(&mut |done, total| {
             progress(CopyStep::Copying, done, total);
         })?;

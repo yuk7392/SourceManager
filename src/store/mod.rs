@@ -17,9 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use check::{Cause, CheckReport, Damage};
-pub use content::{
-    compute_ref, parallel_map, parallel_map_within, thread_count, thread_count_within,
-};
+pub use content::{compute_ref, parallel_map, parallel_map_within, thread_count_within};
 pub use head::{Head, Journal};
 pub use layout::ProjectId;
 pub use message::internal;
@@ -83,7 +81,6 @@ pub struct Store {
 pub struct ObjectInfo {
     pub kind: Kind,
     pub size: u64,
-    pub stored_size: u64,
 }
 
 type Record = (RecordHeader, Vec<u8>);
@@ -250,7 +247,6 @@ impl Store {
                         return Ok(Some(ObjectInfo {
                             kind: header.kind,
                             size: header.raw_length as u64,
-                            stored_size: header.stored_length as u64,
                         }));
                     }
                 }
@@ -452,6 +448,7 @@ fn read_status(
 
 #[cfg(test)]
 mod tests {
+    use super::content::thread_count;
     use super::*;
     use std::fs;
 

@@ -672,7 +672,7 @@ fn mirrors_copy_only_what_is_new() {
 
     let source = Store::open(&temp.root()).unwrap();
     let mut mirror = source.mirror_to(&target).unwrap();
-    assert!(mirror.previous().is_none());
+    assert!(mirror.is_new());
     let mut seen = 0;
     let copied = mirror
         .copy(&mut |done, total| {
@@ -694,7 +694,7 @@ fn mirrors_copy_only_what_is_new() {
     let grown = data_bytes(&temp.root()) - before;
     let source = Store::open(&temp.root()).unwrap();
     let mut mirror = source.mirror_to(&target).unwrap();
-    assert_eq!(mirror.previous().unwrap().op, first);
+    assert!(!mirror.is_new());
     assert_eq!(mirror.copy(&mut |_, _| {}).unwrap(), grown);
     drop(mirror);
     assert_eq!(history(&Store::open(&target).unwrap()), ["init"]);
@@ -1404,7 +1404,7 @@ fn info_reads_only_the_record_header() {
     let store = Store::open(&root).unwrap();
     let info = store.info(&content.id).unwrap().unwrap();
     assert_eq!((info.kind, info.size), (Kind::Blob, 7000));
-    assert!(info.stored_size < 7000);
+    assert!(data_bytes(&root) < 7000);
     assert_eq!(store.info(&op).unwrap().unwrap().kind, Kind::Op);
     assert_eq!(store.info(&Id([7; 32])).unwrap(), None);
     assert_eq!(store.info(&Id::NONE).unwrap(), None);

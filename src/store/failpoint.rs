@@ -3,6 +3,7 @@ use std::io;
 macro_rules! named_points {
     ($list:ident: $($constant:ident = $name:literal,)*) => {
         $(pub const $constant: &str = $name;)*
+        #[cfg(feature = "failpoints")]
         const $list: &[&str] = &[$($name),*];
     };
 }
@@ -38,10 +39,12 @@ named_points! { ERRORS:
 
 pub const EXIT_CODE: u32 = 86;
 
+#[cfg(feature = "failpoints")]
 pub fn names() -> &'static [&'static str] {
     DEATHS
 }
 
+#[cfg(feature = "failpoints")]
 pub fn error_names() -> &'static [&'static str] {
     ERRORS
 }

@@ -95,8 +95,8 @@ impl Store {
 }
 
 impl Mirror<'_> {
-    pub fn previous(&self) -> Option<&Head> {
-        (!self.is_new).then_some(&self.target.head)
+    pub fn is_new(&self) -> bool {
+        self.is_new
     }
 
     pub fn copy(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<u64> {
