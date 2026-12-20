@@ -2,7 +2,7 @@ use super::selection::Selection;
 use super::transaction::Plan;
 use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
-use crate::work::{Listing, list_paths, write_tree};
+use crate::work::{Folder, Listing, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -40,7 +40,9 @@ impl Repo {
             }
 
             let unresolved = merge.conflicts.iter().filter(|found| !found.is_resolved);
-            let list = list_paths(unresolved.map(|conflict| &conflict.path));
+            let list = transaction
+                .folder()
+                .list(unresolved.map(|conflict| &conflict.path));
             if !list.is_empty() {
                 return Err(Error::stopped(format!(
                     "해결하지 않은 충돌이 있어 멈췄습니다. 저장된 것은 없습니다.{list}\n\
@@ -58,6 +60,7 @@ impl Repo {
         let mut survey = transaction.survey(&[theirs])?;
         if !options.include_large {
             refuse_large_files(
+                transaction.folder(),
                 &survey.listing,
                 |path| selection.contains(path),
                 "저장된 것은 없습니다",
@@ -73,8 +76,9 @@ impl Repo {
         if !unmatched.is_empty() {
             return Err(Error::stopped(format!(
                 "저장할 파일을 찾지 못해 멈췄습니다. 저장된 것은 없습니다.{}\n\
-                 이름이 맞는지, 제외된 파일이 아닌지 확인하세요.",
-                list_paths(&unmatched)
+                 이름이 맞는지, 제외된 파일이 아닌지 확인하세요. \
+                 설명에 빈칸이 있으면 -m \"첫 저장\"처럼 큰따옴표로 묶으세요.",
+                transaction.folder().list(&unmatched)
             )));
         }
 
@@ -147,6 +151,7 @@ fn first_line(message: &str) -> &str {
 }
 
 pub fn refuse_large_files(
+    folder: &Folder,
     listing: &Listing,
     is_wanted: impl Fn(&WPath) -> bool,
     what_happened: &str,
@@ -165,7 +170,10 @@ pub fn refuse_large_files(
 
     let list: String = large
         .iter()
-        .map(|(path, size)| format!("\n  {path}   {}MB", with_commas(size / (1024 * 1024))))
+        .map(|(path, size)| {
+            let megabytes = with_commas(size / (1024 * 1024));
+            format!("\n  {}   {megabytes}MB", folder.show(path))
+        })
         .collect();
     let patterns: String = large
         .iter()

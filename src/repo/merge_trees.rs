@@ -5,7 +5,7 @@ use super::tree_of;
 use crate::store::{Conflict, Id, Ref, Store, Writer, parallel_map};
 use crate::text::decode::{Encoding, detect};
 use crate::text::merge::{Merged, merge_lines};
-use crate::work::{TreeChange, diff_trees, list_files, list_paths, write_tree};
+use crate::work::{Folder, TreeChange, diff_trees, list_files, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -22,6 +22,7 @@ pub struct MergedFile {
 }
 
 pub fn merge_trees(
+    folder: &Folder,
     writer: &Writer,
     base: Id,
     ours: Id,
@@ -51,7 +52,7 @@ pub fn merge_trees(
         .into_iter()
         .filter_map(Result::transpose)
         .collect::<Result<_>>()?;
-    refuse_name_clashes(writer, ours, &merged)?;
+    refuse_name_clashes(folder, writer, ours, &merged)?;
     Ok(merged)
 }
 
@@ -135,7 +136,12 @@ struct Named {
     is_dir: bool,
 }
 
-fn refuse_name_clashes(store: &Store, ours: Id, merged: &[MergedFile]) -> Result<()> {
+fn refuse_name_clashes(
+    folder: &Folder,
+    store: &Store,
+    ours: Id,
+    merged: &[MergedFile],
+) -> Result<()> {
     let is_any_placed = merged.iter().any(|file| file.content.is_some());
     if !is_any_placed {
         return Ok(());
@@ -191,11 +197,11 @@ fn refuse_name_clashes(store: &Store, ours: Id, merged: &[MergedFile]) -> Result
     Err(Error::stopped(format!(
         "합치면 같은 이름의 파일과 폴더가 생기거나 대소문자만 다른 이름이 생겨서 병합을 시작하지 \
          않았습니다.{}\n한쪽 브랜치에서 이름을 바꿔 commit한 뒤 다시 실행하세요.",
-        list_paths(&clashes)
+        folder.list(&clashes)
     )))
 }
 
-pub fn base_tree(writer: &Writer, ours: Id, theirs: Id) -> Result<Id> {
+pub fn base_tree(folder: &Folder, writer: &Writer, ours: Id, theirs: Id) -> Result<Id> {
     let bases = merge_bases(writer, ours, theirs)?;
     let Some((&first, others)) = bases.split_first() else {
         return Ok(Id::NONE);
@@ -203,12 +209,13 @@ pub fn base_tree(writer: &Writer, ours: Id, theirs: Id) -> Result<Id> {
     let first_tree = tree_of(writer, first)?;
     let mut tree = first_tree;
     for &other in others {
-        let older = base_tree(writer, first, other)?;
+        let older = base_tree(folder, writer, first, other)?;
         let labels = Labels {
             ours: "base 1",
             theirs: "base 2",
         };
-        let Ok(merged) = merge_trees(writer, older, tree, tree_of(writer, other)?, labels) else {
+        let Ok(merged) = merge_trees(folder, writer, older, tree, tree_of(writer, other)?, labels)
+        else {
             return Ok(first_tree);
         };
         let changes: Vec<(WPath, Option<Ref>)> = merged

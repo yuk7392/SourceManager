@@ -102,6 +102,16 @@ pub fn to_display(bytes: &[u8]) -> String {
     }
 }
 
+pub fn quote_for_shell(text: String) -> String {
+    let is_split_by_shells =
+        |letter: char| letter.is_whitespace() || "&()',;`{}@#%^=+!$".contains(letter);
+    if text.contains(is_split_by_shells) {
+        format!("\"{text}\"")
+    } else {
+        text
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WPath(Vec<u8>);
 
@@ -192,6 +202,24 @@ impl WPath {
 
     pub fn is_same_file_name(&self, other: &WPath) -> bool {
         self == other || self.fold() == other.fold()
+    }
+
+    pub fn shown_from(&self, dir: &WPath) -> String {
+        let is_same = |(left, right): &(&[u8], &[u8])| left == right || fold(left) == fold(right);
+        let shared = self
+            .components()
+            .zip(dir.components())
+            .take_while(is_same)
+            .count();
+        let climbs = dir.components().count() - shared;
+        let names: Vec<String> = std::iter::repeat_n("..".to_owned(), climbs)
+            .chain(self.components().skip(shared).map(to_display))
+            .collect();
+        quote_for_shell(match names.first() {
+            None => ".".to_owned(),
+            Some(first) if first.starts_with('-') => format!("./{}", names.join("/")),
+            Some(_) => names.join("/"),
+        })
     }
 
     pub fn under(&self, root: &Path) -> PathBuf {
@@ -299,6 +327,23 @@ mod tests {
         assert_eq!(WPath::from_relative(Path::new(r".\a\bc/d.txt")), Some(path));
         assert_eq!(WPath::from_relative(Path::new(r"..\a")), None);
         assert_eq!(WPath::from_relative(Path::new(r"C:\a")), None);
+    }
+
+    #[test]
+    fn shown_paths_can_be_typed_back() {
+        let shown = |path: &str, dir: &str| {
+            let path = WPath::from_bytes(path.into()).unwrap();
+            path.shown_from(&WPath::from_bytes(dir.into()).unwrap())
+        };
+        assert_eq!(shown("a/b.txt", ""), "a/b.txt");
+        assert_eq!(shown("a/b.txt", "A"), "b.txt");
+        assert_eq!(shown("a/b.txt", "a/c/d"), "../../b.txt");
+        assert_eq!(shown("a", "a"), ".");
+        assert_eq!(shown("", "a"), "..");
+        assert_eq!(shown("ab", "a"), "../ab");
+        assert_eq!(shown("-x", ""), "./-x");
+        assert_eq!(shown("a/내 문서.txt", "a"), "\"내 문서.txt\"");
+        assert_eq!(shown("a,b", ""), "\"a,b\"");
     }
 
     #[test]

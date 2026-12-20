@@ -99,13 +99,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn list_paths<'a>(paths: impl IntoIterator<Item = &'a WPath>) -> String {
-    paths
-        .into_iter()
-        .map(|path| format!("\n  {path}"))
-        .collect()
-}
-
 impl<'a> Held<'a> {
     pub fn hold(folder: &'a Folder, steps: Vec<Step>) -> Result<Self> {
         let mut held = Self {
@@ -193,7 +186,7 @@ impl<'a> Held<'a> {
             return Err(Error::stopped(format!(
                 "저장하지 않는 파일이 있는 자리에 다른 파일을 놓아야 해서 멈췄습니다. 바뀐 것은 없습니다.{}\n\
                  이 파일들을 다른 곳으로 옮긴 뒤 다시 실행하세요.",
-                list_paths(&blocked)
+                self.folder.list(&blocked)
             )));
         }
 
@@ -562,7 +555,7 @@ fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
         if !changed.is_empty() {
             return Err(Error::stopped(format!(
                 "명령이 도는 사이에 바뀐 파일이 있어 멈췄습니다. 바꾼 것은 없습니다.{}\n다시 실행하세요.",
-                list_paths(changed)
+                folder.list(changed)
             )));
         }
 
@@ -575,7 +568,7 @@ fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
             return Err(Error::stopped(format!(
                 "다른 프로그램이 쓰고 있는 파일이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n\
                  그 프로그램을 닫고 다시 실행하세요.",
-                list_paths(names)
+                folder.list(names)
             )));
         }
 

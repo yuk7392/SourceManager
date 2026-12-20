@@ -7,7 +7,7 @@ use super::transaction::Plan;
 use crate::store::{FileValue, Ref};
 use crate::text::decode::{Encoding, detect};
 use crate::text::merge::conflict_marker_lines;
-use crate::work::{Step, WorkFile, list_paths};
+use crate::work::{Folder, Step, WorkFile};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -48,7 +48,7 @@ impl Repo {
         if !unmatched.is_empty() {
             return Err(Error::stopped(format!(
                 "충돌한 파일이 아니라서 멈췄습니다. 바뀐 것은 없습니다.{}",
-                list_paths(&unmatched)
+                transaction.folder().list(&unmatched)
             )));
         }
 
@@ -66,8 +66,7 @@ impl Repo {
         let mut steps = Vec::new();
         match resolution {
             Resolution::AsIs => {
-                let root = transaction.folder();
-                refuse_marked_files(&chosen_paths, |path| std::fs::read(root.path(path)).ok())?;
+                refuse_marked_files(transaction.folder(), &chosen_paths)?;
             }
             Resolution::Ours | Resolution::Theirs => {
                 for (&index, file) in chosen.iter().zip(files) {
@@ -131,10 +130,10 @@ fn step_to(path: &WPath, before: Option<WorkFile>, wanted: Option<Ref>) -> Optio
     })
 }
 
-fn refuse_marked_files(paths: &[WPath], read: impl Fn(&WPath) -> Option<Vec<u8>>) -> Result<()> {
+fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
     let mut list = String::new();
     for path in paths {
-        let Some(content) = read(path) else {
+        let Ok(content) = std::fs::read(folder.path(path)) else {
             continue;
         };
         if detect(&content) == Encoding::Binary {
@@ -146,7 +145,11 @@ fn refuse_marked_files(paths: &[WPath], read: impl Fn(&WPath) -> Option<Vec<u8>>
             .map(usize::to_string)
             .collect();
         if !lines.is_empty() {
-            list.push_str(&format!("\n  {path}: {}번째 줄", lines.join(", ")));
+            list.push_str(&format!(
+                "\n  {}: {}번째 줄",
+                folder.show(path),
+                lines.join(", ")
+            ));
         }
     }
 

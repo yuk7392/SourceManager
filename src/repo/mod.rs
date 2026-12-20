@@ -77,6 +77,7 @@ pub struct Repo {
     root: PathBuf,
     typed_root: PathBuf,
     start: PathBuf,
+    here: WPath,
 }
 
 pub struct Reading {
@@ -136,6 +137,11 @@ impl Repo {
             .to_path_buf();
         Ok(Self {
             root: real_path(&typed_root)?,
+            here: start
+                .strip_prefix(&typed_root)
+                .ok()
+                .and_then(WPath::from_relative)
+                .unwrap_or_default(),
             typed_root,
             start,
         })
@@ -143,6 +149,14 @@ impl Repo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn here(&self) -> &WPath {
+        &self.here
+    }
+
+    pub fn show_path(&self, path: &WPath) -> String {
+        path.shown_from(&self.here)
     }
 
     pub fn path(&self, typed: &Path) -> Result<WPath> {
@@ -158,7 +172,7 @@ impl Repo {
     }
 
     fn folder(&self) -> Result<work::Folder> {
-        work::Folder::open(&self.root)
+        Ok(work::Folder::open(&self.root)?.seen_from(&self.here))
     }
 
     fn read_store(&self) -> Result<Store> {

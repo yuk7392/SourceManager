@@ -14,6 +14,7 @@ const CLOCK_TICK_MARGIN: i64 = 1_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
     root: PathBuf,
+    seen_from: WPath,
     identity: (u32, u64),
     tracks_change_time: bool,
     boot_time: i64,
@@ -26,10 +27,27 @@ impl Folder {
         let volume = win::volume_of(root).map_err(at)?;
         Ok(Self {
             root: root.to_path_buf(),
+            seen_from: WPath::root(),
             identity: (info.volume_serial, info.file_id),
             tracks_change_time: volume.tracks_change_time(),
             boot_time: win::boot_time()?,
         })
+    }
+
+    pub fn seen_from(mut self, dir: &WPath) -> Self {
+        self.seen_from = dir.clone();
+        self
+    }
+
+    pub fn show(&self, path: &WPath) -> String {
+        path.shown_from(&self.seen_from)
+    }
+
+    pub fn list<'a>(&self, paths: impl IntoIterator<Item = &'a WPath>) -> String {
+        let paths = paths.into_iter();
+        paths
+            .map(|path| format!("\n  {}", self.show(path)))
+            .collect()
     }
 
     pub fn root(&self) -> &Path {

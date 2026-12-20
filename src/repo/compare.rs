@@ -7,7 +7,7 @@ use super::{Change, ChangeKind, LogEntry, Repo, head_commit, history, theirs_tre
 use crate::store::{Commit, Id, Ref, Store, compute_ref, parallel_map};
 use crate::text::decode::{Encoding, decode, detect};
 use crate::text::diff::{self, LineKind};
-use crate::work::{Folder, Survey, Unreadable, diff_trees, find_matching, list_paths};
+use crate::work::{Folder, Survey, Unreadable, diff_trees, find_matching};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -96,7 +96,7 @@ impl Repo {
         if let Some(name) = &options.to {
             let to = find(name)?;
             let pairs = stored_pairs(store, from, to, &selection)?;
-            refuse_unknown_paths(&selection, |path| {
+            refuse_unknown_paths(&folder, &selection, |path| {
                 let sides = [from, to].map(|tree| find_matching(store, tree, path));
                 let [before, after] = sides;
                 Ok(!before?.is_empty() || !after?.is_empty())
@@ -120,7 +120,7 @@ impl Repo {
             selection.contains(&entry.path);
         }
 
-        refuse_unknown_paths(&selection, |_| Ok(false))?;
+        refuse_unknown_paths(&folder, &selection, |_| Ok(false))?;
         let pairs = survey
             .listing
             .entries
@@ -182,6 +182,7 @@ impl Repo {
 }
 
 fn refuse_unknown_paths(
+    folder: &Folder,
     selection: &Selection,
     is_known: impl Fn(&WPath) -> Result<bool>,
 ) -> Result<()> {
@@ -198,7 +199,7 @@ fn refuse_unknown_paths(
 
     Err(Error::stopped(format!(
         "견줄 파일을 찾지 못했습니다.{}",
-        list_paths(&unknown)
+        folder.list(&unknown)
     )))
 }
 

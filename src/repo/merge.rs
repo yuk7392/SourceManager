@@ -7,7 +7,7 @@ use super::status::unsaved_changes;
 use super::transaction::{Plan, refuse_unreadable, steps_to};
 use super::{Change, Repo, branch_mut, find_branch, timestamp, tree_of};
 use crate::store::{Commit, Id, Merge, Ref};
-use crate::work::{diff_trees, list_paths, write_tree};
+use crate::work::{diff_trees, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -45,13 +45,15 @@ impl Repo {
 
         let mut survey = transaction.survey(&[])?;
         survey.compare_with_head(transaction.folder())?;
-        refuse_unreadable(&survey.unreadable)?;
+        refuse_unreadable(transaction.folder(), &survey.unreadable)?;
         let unsaved = unsaved_changes(&survey.listing);
         if !unsaved.is_empty() {
             return Err(Error::stopped(format!(
                 "저장하지 않은 변경이 있어 병합을 시작하지 않았습니다.{}\n\
                  먼저 `sm commit -m \"설명\"`으로 저장하세요.",
-                list_paths(unsaved.iter().map(|change| &change.path))
+                transaction
+                    .folder()
+                    .list(unsaved.iter().map(|change| &change.path))
             )));
         }
 
@@ -84,8 +86,15 @@ impl Repo {
             ours: &our_name,
             theirs: &their_name,
         };
-        let base = base_tree(store, ours, theirs)?;
-        let merged = merge_trees(store, base, our_tree, their_tree, labels)?;
+        let base = base_tree(transaction.folder(), store, ours, theirs)?;
+        let merged = merge_trees(
+            transaction.folder(),
+            store,
+            base,
+            our_tree,
+            their_tree,
+            labels,
+        )?;
         let mut wanted: Vec<(WPath, Option<Ref>)> = Vec::new();
         let mut conflicts = Vec::new();
         for file in merged {

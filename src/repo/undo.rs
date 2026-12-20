@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::transaction::{Tops, Transaction};
 use super::{Reading, Repo, timestamp};
 use crate::store::{FileChange, FileValue, Id, Op, OpKind, Ref, Store, Timestamp, Writer};
-use crate::work::{Step, WorkFile, list_paths};
+use crate::work::{Step, WorkFile};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -260,7 +260,7 @@ fn reverse(
         return Err(Error::stopped(format!(
             "그 명령이 바꾼 파일을 그 뒤에 또 고쳐서 멈췄습니다. {doing} 아래 파일의 지금 내용이 \
              밀려납니다.{}\n그래도 진행하려면 `{command}`를 실행하세요.",
-            list_paths(edited)
+            transaction.folder().list(edited)
         )));
     }
 

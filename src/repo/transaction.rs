@@ -128,7 +128,7 @@ impl Transaction {
             .unreadable
             .iter()
             .filter(|unreadable| is_wanted(&unreadable.path));
-        refuse_unreadable(unreadable)
+        refuse_unreadable(&self.folder, unreadable)
     }
 
     pub fn cached_listing(&self) -> Option<Listing> {
@@ -183,7 +183,7 @@ impl Transaction {
             }
         }
 
-        refuse_unreadable(&unreadable)?;
+        refuse_unreadable(&self.folder, &unreadable)?;
         Ok(files)
     }
 
@@ -348,10 +348,19 @@ pub fn steps_to(
         .collect()
 }
 
-pub fn refuse_unreadable<'a>(unreadable: impl IntoIterator<Item = &'a Unreadable>) -> Result<()> {
+pub fn refuse_unreadable<'a>(
+    folder: &Folder,
+    unreadable: impl IntoIterator<Item = &'a Unreadable>,
+) -> Result<()> {
     let list: String = unreadable
         .into_iter()
-        .map(|unreadable| format!("\n  {}: {}", unreadable.path, unreadable.reason))
+        .map(|unreadable| {
+            format!(
+                "\n  {}: {}",
+                folder.show(&unreadable.path),
+                unreadable.reason
+            )
+        })
         .collect();
     if list.is_empty() {
         return Ok(());

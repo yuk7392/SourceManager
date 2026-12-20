@@ -5,7 +5,7 @@ use super::selection::Selection;
 use super::transaction::{Plan, steps_to};
 use super::{Change, Repo, theirs_tree, tree_of};
 use crate::store::Ref;
-use crate::work::{Step, list_files, list_paths};
+use crate::work::{Step, list_files};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -50,7 +50,7 @@ impl Repo {
         if !unmatched.is_empty() {
             return Err(Error::stopped(format!(
                 "저장된 적이 없는 파일이라 되돌릴 내용이 없습니다. 바뀐 것은 없습니다.{}",
-                list_paths(&unmatched)
+                transaction.folder().list(&unmatched)
             )));
         }
 
