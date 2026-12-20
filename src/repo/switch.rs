@@ -6,7 +6,7 @@ use super::transaction::{Plan, steps_to};
 use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
 use crate::store::{Id, Ref, Store};
 use crate::text::ignore::IgnoreSet;
-use crate::work::{IGNORE_FILES, Listing, diff_trees, find_in_tree, read_tree, write_tree};
+use crate::work::{IGNORE_FILES, Listing, Step, diff_trees, find_in_tree, read_tree, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -18,6 +18,7 @@ pub struct SwitchOutcome {
     pub shelved_changes: usize,
     pub restored_changes: usize,
     pub left_files: Vec<WPath>,
+    pub shelved_new_files: Vec<WPath>,
 }
 
 impl Repo {
@@ -91,6 +92,7 @@ impl Repo {
             shelved_changes: unsaved.len(),
             restored_changes: diff_trees(store, target_commit_tree, target_tree)?.len(),
             left_files: left.into_iter().collect(),
+            shelved_new_files: new_files_taken_away(&survey.listing, &steps),
             to: target.name,
             from,
         };
@@ -103,6 +105,15 @@ impl Repo {
         })?;
         Ok(outcome)
     }
+}
+
+fn new_files_taken_away(listing: &Listing, steps: &[Step]) -> Vec<WPath> {
+    let is_new = |path| listing.find(path).is_some_and(|entry| entry.head.is_none());
+    steps
+        .iter()
+        .filter(|step| step.after.is_none() && is_new(&step.path))
+        .map(|step| step.path.clone())
+        .collect()
 }
 
 fn files_to_leave(store: &Store, listing: &Listing, target: Id) -> Result<BTreeSet<WPath>> {

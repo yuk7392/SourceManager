@@ -1004,3 +1004,25 @@ fn a_large_file_already_in_the_record_does_not_stop() {
     );
     assert_eq!(recorded(), before);
 }
+
+#[test]
+fn a_switch_names_the_new_files_it_takes_away() {
+    let place = Place::new("repo-taken-away");
+    place.write("x", "1");
+    place.commit("1");
+    place.repo().create_branch("old", None).unwrap();
+    place.write(".gitignore", ".env\n");
+    place.commit("ignore");
+    place.write(".env", "SECRET");
+    place.write("y", "new");
+    place.write("x", "edited");
+    let outcome = place.repo().switch("old", false).unwrap();
+    assert_eq!(outcome.shelved_new_files, [wpath("y")]);
+    assert!(place.exists(".env") && !place.exists("y"));
+    place.repo().create_branch("old2", None).unwrap();
+    let outcome = place.repo().switch("old2", false).unwrap();
+    assert_eq!(outcome.shelved_new_files, [wpath(".env")]);
+    assert!(!place.exists(".env"));
+    let outcome = place.repo().switch("old", false).unwrap();
+    assert!(outcome.shelved_new_files.is_empty());
+}
