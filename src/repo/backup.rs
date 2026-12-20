@@ -3,7 +3,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use super::status::unsaved_changes;
 use super::{Reading, Repo, STORE_DIR, head_commit, real_path, timestamp, tree_of};
 use crate::store::{CheckReport, FileValue, Id, Op, OpKind, Store, Writer};
-use crate::work::{Folder, FolderGoals, Held, Listing, Step, WorkFile, list_files, pack_cache};
+use crate::work::{
+    Folder, FolderGoals, Held, Listing, Step, Unreadable, WorkFile, list_files, pack_cache,
+};
 use crate::wpath::WPath;
 use crate::{Error, Result, win};
 
@@ -22,6 +24,7 @@ pub struct BackupOutcome {
     pub is_new: bool,
     pub check: CheckReport,
     pub unsaved_changes: usize,
+    pub unreadable: Vec<Unreadable>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +57,7 @@ impl Repo {
 
         refuse_other_files(&place)?;
         let reading = self.read()?;
-        let unsaved = unsaved_changes(&self.survey_unsaved(&reading)?.listing);
+        let survey = self.survey_unsaved(&reading)?;
         let mut mirror = reading.store.mirror_to(&place.join(STORE_DIR))?;
         let is_new = mirror.previous().is_none();
         let copied_bytes = mirror.copy(&mut |done, total| {
@@ -77,7 +80,8 @@ impl Repo {
             copied_bytes,
             is_new,
             check,
-            unsaved_changes: unsaved.len(),
+            unsaved_changes: unsaved_changes(&survey.listing).len(),
+            unreadable: survey.unreadable,
         })
     }
 

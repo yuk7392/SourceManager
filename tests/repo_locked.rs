@@ -552,3 +552,25 @@ fn a_folder_that_cannot_be_removed_is_not_called_put_back() {
         assert!(place.exists("dir/k.log"));
     });
 }
+
+#[test]
+fn a_backup_names_the_files_it_could_not_compare() {
+    let place = Place::new("locked-backup");
+    place.write("a", "1");
+    place.write("b", "1");
+    place.commit("1");
+    place.write("a", "2");
+    place.write("b", "2");
+    let lock = open_sharing(&place, "b", 0);
+    let backup = || {
+        let usb = place.beside("usb");
+        place.repo().backup(&usb, &mut |_, _, _| {}).unwrap()
+    };
+    let outcome = backup();
+    assert_eq!(outcome.unsaved_changes, 1);
+    let names: Vec<&WPath> = outcome.unreadable.iter().map(|file| &file.path).collect();
+    assert_eq!(names, [&wpath("b")]);
+    drop(lock);
+    let outcome = backup();
+    assert_eq!((outcome.unsaved_changes, outcome.unreadable.len()), (2, 0));
+}
