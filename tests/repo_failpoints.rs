@@ -93,6 +93,17 @@ fn run(repo: &Repo, command: &str) -> Result<()> {
             let copy = folder.join("usb").join("project");
             Repo::clone(&copy, &folder.join("cloned"), &mut |_, _, _| {}).map(drop)
         }
+        "clone beside" => {
+            let folder = repo.root().parent().unwrap();
+            let copy = folder.join("usb").join("project");
+            let target = folder.join("cloned");
+            Repo::clone(&copy, &target, &mut |_, _, _| {
+                let _ = fs::create_dir_all(target.join("only"));
+                fs::write(target.join("only").join("notes"), "mine").unwrap();
+                fs::write(target.join("notes"), "mine").unwrap();
+            })
+            .map(drop)
+        }
         other => panic!("{other}"),
     }
 }
@@ -636,4 +647,49 @@ fn a_folder_made_after_a_kill_does_not_stop_the_undo() {
     place.repo().undo(false).unwrap();
     assert_same_files(&place.picture().files, &before.files, "undone again");
     place.assert_sound();
+}
+
+#[test]
+fn a_clone_that_fails_takes_back_only_its_own() {
+    let place = Place::new("failed-clone");
+    set_up(&place, "resolve");
+    let usb = place.beside("usb");
+    place.repo().backup(&usb, &mut |_, _, _| {}).unwrap();
+    let target = place.beside("cloned");
+    let errors = store_points::error_names().iter().copied();
+    let settings = ["1", "2", "3", "5"]
+        .map(|count| ("SM_PLACE_FAILS", count))
+        .into_iter()
+        .chain(errors.map(|name| ("SM_IO_ERROR", name)))
+        .chain([("SM_IO_ERROR", "head-confirm,head-revert")]);
+    let (mut refused, mut kept) = (0, 0);
+    for setting in settings {
+        for command in ["clone", "clone beside"] {
+            let when = format!("{command} {setting:?}");
+            let end = run_child(&place, command, &[setting]);
+            if end == End::Finished {
+                let repo = Repo::open(&target).unwrap();
+                assert!(repo.verify(&mut |_, _| {}).unwrap().is_sound, "{when}");
+                fs::remove_dir_all(&target).unwrap();
+                continue;
+            }
+
+            refused += 1;
+            assert!(matches!(end, End::Refused(_)), "{when}: {end:?}");
+            let is_before_copying = setting.1 == "data-dir-confirm";
+            if command == "clone" || is_before_copying {
+                assert!(!target.exists(), "{when}");
+                continue;
+            }
+
+            kept += 1;
+            let left: Vec<String> = snapshot(&target).keys().map(ToString::to_string).collect();
+            assert_eq!(left, ["notes", "only/notes"], "{when}");
+            assert_eq!(empty_dirs(&target).len(), 0, "{when}");
+            assert!(!target.join(".sm").exists(), "{when}");
+            fs::remove_dir_all(&target).unwrap();
+        }
+    }
+
+    assert!(refused >= 12 && kept >= 5, "{refused} {kept}");
 }

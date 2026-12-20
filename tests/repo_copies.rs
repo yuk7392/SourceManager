@@ -223,3 +223,66 @@ fn commands_from_before_the_copy_are_undone_as_in_the_original() {
 
     assert!(undone > 8, "{undone}");
 }
+
+fn damage(copy: &Path) {
+    let data = copy.join(".sm").join("data").join("000000.dat");
+    let mut bytes = fs::read(&data).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xFF;
+    fs::write(&data, bytes).unwrap();
+}
+
+#[test]
+fn a_failed_clone_leaves_what_others_put_there() {
+    for is_damaged in [false, true] {
+        let place = Place::new("copies-failed");
+        place.write("config.json", "saved");
+        place.write("src/a", "saved");
+        place.commit("1");
+        let copy = backup(&place.repo(), &place.beside("usb")).unwrap().place;
+        if is_damaged {
+            damage(&copy);
+        }
+
+        for is_present in [false, true] {
+            let target = place.beside("cloned");
+            if is_present {
+                fs::create_dir(&target).unwrap();
+            }
+
+            let mut is_done = false;
+            let refused = Repo::clone(&copy, &target, &mut |_, _, _| {
+                if !is_done {
+                    is_done = true;
+                    fs::write(target.join("config.json"), "mine").unwrap();
+                    fs::create_dir_all(target.join("src")).unwrap();
+                    fs::write(target.join("src").join("notes.txt"), "mine").unwrap();
+                }
+            });
+            assert!(refused.is_err());
+            assert_eq!(names_in(&target), ["config.json", "src"]);
+            assert_eq!(names_in(&target.join("src")), ["notes.txt"]);
+            assert_eq!(fs::read(target.join("config.json")).unwrap(), b"mine");
+            fs::remove_dir_all(&target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_failed_clone_takes_back_only_the_folders_it_made() {
+    let place = Place::new("copies-failed-folders");
+    place.write("a", "1");
+    place.commit("1");
+    let copy = backup(&place.repo(), &place.beside("usb")).unwrap().place;
+    damage(&copy);
+    let outer = place.beside("outer");
+    assert!(clone(&copy, &outer.join("made").join("cloned")).is_err());
+    assert!(!outer.exists());
+    fs::create_dir(&outer).unwrap();
+    assert!(clone(&copy, &outer.join("made").join("cloned")).is_err());
+    assert_eq!(names_in(&outer), Vec::<String>::new());
+    let target = outer.join("cloned");
+    fs::create_dir(&target).unwrap();
+    assert!(clone(&copy, &target).is_err());
+    assert_eq!(names_in(&target), Vec::<String>::new());
+}

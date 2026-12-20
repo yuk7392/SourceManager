@@ -454,3 +454,39 @@ fn a_file_that_appears_in_the_way_is_named() {
         assert_eq!(place.read(appearing), "mine");
     }
 }
+
+#[test]
+fn taking_back_leaves_what_others_put_in_the_place() {
+    let place = Place::new("locked-take-back");
+    let folder = Folder::open(&place.root).unwrap();
+    let writer = Writer::open(&place.root.join(".sm")).unwrap();
+    let content = writer.put_file(&mut "theirs".as_bytes()).unwrap();
+    let names = ["a", "dir/deep/b", "dir/deep/c", "full/d"];
+    let steps = names
+        .iter()
+        .map(|name| Step {
+            path: wpath(name),
+            before: None,
+            after: Some(FileValue {
+                content,
+                attributes: 0,
+            }),
+        })
+        .collect();
+    let new_tmp_path = || writer.new_tmp_path();
+    let mut held = Held::hold(&folder, steps, &FolderGoals::default()).unwrap();
+    held.prepare(&writer, &new_tmp_path).unwrap();
+    held.apply(&writer, &new_tmp_path).unwrap();
+    assert!(fs::write(place.path("a"), "mine").is_err());
+    place.delete("a");
+    place.write("a", "mine");
+    place.write("full/mine", "mine");
+    held.take_back();
+    let left: Vec<String> = snapshot(&place.root)
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(left, ["a", "full/mine"]);
+    assert_eq!(place.read("a"), "mine");
+    assert!(!place.path("dir").exists());
+}

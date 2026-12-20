@@ -646,6 +646,21 @@ impl<'a> Held<'a> {
         )
     }
 
+    pub fn take_back(&mut self) {
+        for item in &self.items {
+            if item.stage.load(Ordering::Relaxed) == PLACED
+                && let Some(file) = lock(&item.new).take()
+            {
+                let _ = win::delete_open_file(&file);
+                item.stage.store(REMOVED, Ordering::Relaxed);
+            }
+        }
+
+        for dir in self.log.created.drain(..).rev() {
+            let _ = fs::remove_dir(self.folder.path(&dir));
+        }
+    }
+
     pub fn results(&self) -> Vec<(WPath, Option<WorkFile>)> {
         let seen_at = now();
         parallel_map(&self.items, |item| {

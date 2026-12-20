@@ -117,22 +117,35 @@ impl Repo {
             )));
         }
 
-        let items = items_in(&target)?;
-        let was_present = items.is_some();
-        if items.is_some_and(|mut items| items.next().is_some()) {
+        if items_in(&target)?.is_some_and(|mut items| items.next().is_some()) {
             return Err(Error::stopped(format!(
                 "새 폴더는 없거나 비어 있어야 합니다: {}",
                 win::show_path(&target)
             )));
         }
 
-        std::fs::create_dir_all(&target).map_err(|error| Error::at_path(&target, &error))?;
-        let cloned = fill_clone(&reading, &target, progress);
+        let mut made = Vec::new();
+        let cloned = make_dirs(&target, &mut made)
+            .and_then(|()| real_path(&target))
+            .and_then(|root| {
+                make_dir(&root.join(STORE_DIR))?;
+                let filled = fill_clone(&reading, &root, progress);
+                if filled.is_err() {
+                    let _ = std::fs::remove_dir_all(root.join(STORE_DIR));
+                }
+
+                filled
+            });
         if cloned.is_err() {
-            clear_clone(&target, was_present);
+            for dir in made.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
 
-        cloned
+        Ok(CloneOutcome {
+            root: target,
+            ..cloned?
+        })
     }
 }
 
@@ -217,26 +230,22 @@ fn remember(repo: &Repo, tree: Id, placed: Vec<(WPath, Option<WorkFile>)>) -> Re
     Ok(())
 }
 
-fn clear_clone(target: &Path, was_present: bool) {
-    let Ok(root) = real_path(target) else {
-        return;
-    };
-    for item in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let path = item.path();
-        let _ = match item.file_type() {
-            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
-            _ => std::fs::remove_file(&path),
-        };
-    }
-
-    if !was_present {
-        let _ = std::fs::remove_dir(&root);
-    }
+fn make_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir(dir).map_err(|error| Error::at_path(dir, &error))
 }
 
-fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Result<CloneOutcome> {
+fn make_dirs(target: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+    let missing: Vec<&Path> = target.ancestors().take_while(|dir| !dir.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        make_dir(dir)?;
+        made.push(dir.to_path_buf());
+    }
+
+    Ok(())
+}
+
+fn fill_clone(reading: &Reading, root: &Path, progress: CopyProgress) -> Result<CloneOutcome> {
     let Reading { store, state, .. } = reading;
-    let root = real_path(target)?;
     let store_root = root.join(STORE_DIR);
     let mut mirror = store.mirror_to(&store_root)?;
     let copied_bytes = mirror.copy(&mut |done, total| {
@@ -253,7 +262,7 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
     }
 
     let tree = tree_of(store, head_commit(state)?)?;
-    let folder = Folder::open(&root)?;
+    let folder = Folder::open(root)?;
     let files = list_files(store, tree)?;
     let count = files.len();
     let steps = files
@@ -275,21 +284,24 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
     };
     let mut held = Held::hold(&folder, steps, &FolderGoals::default())?;
     held.prepare(store, &new_tmp_path)?;
-    held.apply(store, &new_tmp_path)
-        .map_err(|failure| failure.error)?;
     let was_merging = state.merge.is_some();
-    if was_merging {
-        mirror.publish_followed_by(|writer| start_without_merge(writer, reading))?;
-    } else {
-        mirror.publish()?;
+    let finished = held
+        .apply(store, &new_tmp_path)
+        .map_err(|failure| failure.error)
+        .and_then(|()| match was_merging {
+            true => mirror.publish_followed_by(|writer| start_without_merge(writer, reading)),
+            false => mirror.publish(),
+        });
+    if let Err(error) = finished {
+        held.take_back();
+        return Err(error);
     }
 
     let placed = held.results();
     drop(held);
-    let repo = Repo::open(&root)?;
-    let _ = remember(&repo, tree, placed);
+    let _ = Repo::open(root).and_then(|repo| remember(&repo, tree, placed));
     Ok(CloneOutcome {
-        root: target.to_path_buf(),
+        root: root.to_path_buf(),
         branch: state.current.clone(),
         files: count,
         copied_bytes,
