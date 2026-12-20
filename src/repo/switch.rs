@@ -29,7 +29,7 @@ impl Repo {
             .ok_or_else(|| {
                 let message = no_such_branch(name).message;
                 Error::stopped(format!(
-                    "{message}\n새로 만들며 옮기려면 `sm switch -c {name}`을 실행하세요."
+                    "{message}\n새로 만들며 옮기려면: sm switch -c {name}"
                 ))
             })?
             .clone();

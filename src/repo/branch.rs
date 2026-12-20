@@ -94,7 +94,7 @@ impl Repo {
             if !reasons.is_empty() {
                 return Err(Error::stopped(format!(
                     "{} 브랜치에 {}가 있어 지우지 않았습니다.\n\
-                     그래도 지우려면 `sm branch -D {}`를 실행하세요.",
+                     그래도 지우려면: sm branch -D {}",
                     branch.name,
                     reasons.join("와 "),
                     branch.name
