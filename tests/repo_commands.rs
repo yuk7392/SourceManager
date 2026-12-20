@@ -960,3 +960,47 @@ fn typed_paths_are_ignored_from_where_they_are_typed() {
 
     assert_same(&place.picture(), &before, "refused");
 }
+
+fn make_large(place: &Place, name: &str, last: u8) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut file = fs::File::create(place.path(name)).unwrap();
+    file.seek(SeekFrom::Start(100 * 1024 * 1024)).unwrap();
+    file.write_all(&[last]).unwrap();
+}
+
+#[test]
+fn a_large_file_already_in_the_record_does_not_stop() {
+    let place = Place::new("repo-large-again");
+    place.write("a", "1");
+    place.commit("1");
+    place.repo().create_branch("b", None).unwrap();
+    make_large(&place, "big", 1);
+    let recorded = || {
+        let data = fs::read_dir(place.root.join(".sm/data")).unwrap();
+        let lengths = data.map(|item| item.unwrap().metadata().unwrap().len());
+        lengths.sum::<u64>()
+    };
+    let before = recorded();
+    assert!(message_of(place.repo().switch("b", false)).contains("big"));
+    assert!(message_of(place.try_commit("안 됨")).contains("big"));
+    assert_eq!(recorded(), before);
+    place.repo().switch("b", true).unwrap();
+    place.repo().switch("main", false).unwrap();
+    assert!(place.exists("big"));
+    place.repo().switch("b", false).unwrap();
+    place.repo().switch("main", false).unwrap();
+    place.commit("보관했던 파일");
+    fs::create_dir(place.path("sub")).unwrap();
+    fs::rename(place.path("big"), place.path("sub/big")).unwrap();
+    place.commit("옮김");
+
+    make_large(&place, "other", 2);
+    let before = recorded();
+    let refused = message_of(place.try_commit("안 됨"));
+    assert!(
+        refused.contains("other") && !refused.contains("sub/big"),
+        "{refused}"
+    );
+    assert_eq!(recorded(), before);
+}

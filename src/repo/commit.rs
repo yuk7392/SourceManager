@@ -1,8 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::selection::Selection;
-use super::transaction::Plan;
+use super::transaction::{Plan, Transaction};
 use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
-use crate::work::{Folder, Listing, write_tree};
+use crate::work::{Entry, Listing, read_stable, write_tree};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -60,7 +62,7 @@ impl Repo {
         let mut survey = transaction.survey(&[theirs])?;
         if !options.include_large {
             refuse_large_files(
-                transaction.folder(),
+                &transaction,
                 &survey.listing,
                 |path| selection.contains(path),
                 "저장된 것은 없습니다",
@@ -151,19 +153,20 @@ fn first_line(message: &str) -> &str {
 }
 
 pub fn refuse_large_files(
-    folder: &Folder,
+    transaction: &Transaction,
     listing: &Listing,
     is_wanted: impl Fn(&WPath) -> bool,
     what_happened: &str,
     retry: &str,
 ) -> Result<()> {
-    let large: Vec<(&WPath, u64)> = listing
-        .entries
-        .iter()
-        .filter(|entry| entry.head.is_none())
-        .filter_map(|entry| Some((&entry.path, entry.file?.stat.size)))
-        .filter(|(path, size)| *size >= LARGE_FILE && is_wanted(path))
-        .collect();
+    let mut large: Vec<(&WPath, u64)> = Vec::new();
+    for entry in listing.entries.iter().filter(|entry| entry.head.is_none()) {
+        let size = entry.file.map_or(0, |file| file.stat.size);
+        if size >= LARGE_FILE && is_wanted(&entry.path) && !is_recorded(transaction, entry)? {
+            large.push((&entry.path, size));
+        }
+    }
+
     if large.is_empty() {
         return Ok(());
     }
@@ -172,7 +175,8 @@ pub fn refuse_large_files(
         .iter()
         .map(|(path, size)| {
             let megabytes = with_commas(size / (1024 * 1024));
-            format!("\n  {}   {megabytes}MB", folder.show(path))
+            let path = transaction.folder().show(path);
+            format!("\n  {path}   {megabytes}MB")
         })
         .collect();
     let patterns: String = large
@@ -184,6 +188,21 @@ pub fn refuse_large_files(
          제외하려면:        sm ignore{patterns}\n\
          그대로 저장하려면: {retry}"
     )))
+}
+
+fn is_recorded(transaction: &Transaction, entry: &Entry) -> Result<bool> {
+    let is_new = AtomicBool::new(false);
+    let seen = read_stable(transaction.folder(), &entry.path, &|reader| {
+        transaction.writer().find_file(reader)?.ok_or_else(|| {
+            is_new.store(true, Ordering::Relaxed);
+            Error::stopped("처음 저장하는 내용입니다.")
+        })
+    });
+    if is_new.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    seen.map(|_| true)
 }
 
 fn with_commas(number: u64) -> String {

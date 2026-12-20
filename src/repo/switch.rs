@@ -51,7 +51,7 @@ impl Repo {
         let left = files_to_leave(store, &survey.listing, target_tree)?;
         if !include_large {
             refuse_large_files(
-                transaction.folder(),
+                &transaction,
                 &survey.listing,
                 |path| !left.contains(path),
                 "브랜치를 옮기지 않았고 바뀐 것은 없습니다",

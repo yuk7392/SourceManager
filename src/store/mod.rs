@@ -11,7 +11,7 @@ mod object;
 mod record;
 mod writer;
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -164,6 +164,24 @@ impl Store {
 
     pub fn contains(&self, id: &Id) -> Result<bool> {
         Ok(self.find_entry(id)?.is_some())
+    }
+
+    pub fn find_file(&self, reader: &mut dyn Read) -> Result<Option<Ref>> {
+        let is_absent = AtomicBool::new(false);
+        let found = content::split(reader, &|kind, payload| {
+            let id = Id::of(kind, payload);
+            if matches!(self.index.find(&id), Ok(Some(_))) {
+                return Ok(id);
+            }
+
+            is_absent.store(true, Ordering::Relaxed);
+            Err(message::internal("기록에 없는 내용"))
+        });
+        if is_absent.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+
+        found.map(Some)
     }
 
     fn find_entry(&self, id: &Id) -> Result<Option<Entry>> {
