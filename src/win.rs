@@ -153,6 +153,13 @@ unsafe extern "system" {
     ) -> i32;
     fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, capacity: u32, flags: u32) -> u32;
     fn GetFileAttributesW(path: *const u16) -> u32;
+    fn FileTimeToSystemTime(time: *const i64, calendar: *mut [u16; 8]) -> i32;
+    fn SystemTimeToFileTime(calendar: *const [u16; 8], time: *mut i64) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        zone: *const c_void,
+        universal: *const [u16; 8],
+        local: *mut [u16; 8],
+    ) -> i32;
     fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     fn GetStdHandle(which: u32) -> Handle;
     fn GetConsoleMode(console: Handle, mode: *mut u32) -> i32;
@@ -589,6 +596,23 @@ pub fn open_for_move(path: &Path) -> io::Result<File> {
         .open(verbatim(path)?)
 }
 
+pub fn open_held(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(GENERIC_READ | ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES)
+        .share_mode(SHARE_READ | SHARE_DELETE)
+        .custom_flags(FLAG_OPEN_REPARSE_POINT)
+        .open(verbatim(path)?)
+}
+
+pub fn create_held(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | ACCESS_DELETE)
+        .share_mode(SHARE_READ | SHARE_DELETE)
+        .open(verbatim(path)?)
+}
+
 pub fn create_for_move(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -869,6 +893,19 @@ pub fn boot_time() -> io::Result<i64> {
     }
 
     Ok(time.boot_time.wrapping_sub(time.boot_time_bias as i64))
+}
+
+pub fn local_offset_minutes(file_time: i64) -> io::Result<i16> {
+    const UNITS_PER_MINUTE: i64 = 600_000_000;
+    let mut universal = [0; 8];
+    let mut local = [0; 8];
+    let mut exact = 0;
+    let mut shifted = 0;
+    checked(unsafe { FileTimeToSystemTime(&file_time, &mut universal) })?;
+    checked(unsafe { SystemTimeToTzSpecificLocalTime(ptr::null(), &universal, &mut local) })?;
+    checked(unsafe { SystemTimeToFileTime(&universal, &mut exact) })?;
+    checked(unsafe { SystemTimeToFileTime(&local, &mut shifted) })?;
+    Ok(((shifted - exact) / UNITS_PER_MINUTE) as i16)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1360,6 +1397,27 @@ mod tests {
     }
 
     #[test]
+    fn a_held_file_cannot_be_written_by_others() {
+        let temp = TempDir::new("held");
+        let path = temp.0.join("a");
+        fs::write(&path, b"1").unwrap();
+        let held = open_held(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        let refused = OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        delete_open_file(&held).unwrap();
+        drop(held);
+        assert!(!path.exists());
+
+        let mut made = create_held(&path).unwrap();
+        made.write_all(b"2").unwrap();
+        let refused = OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        rename_open_file(&made, &temp.0.join("b"), false).unwrap();
+        assert_eq!(fs::read(temp.0.join("b")).unwrap(), b"2");
+    }
+
+    #[test]
     fn long_paths_work() {
         let temp = TempDir::new("long");
         let mut deep = verbatim(&temp.0).unwrap();
@@ -1392,6 +1450,9 @@ mod tests {
         let since_1601 = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64 / 100
             + 116_444_736_000_000_000;
         assert!(first < since_1601 && first > since_1601 - 10_000_000 * 86_400 * 365);
+
+        let offset = local_offset_minutes(since_1601).unwrap();
+        assert!((-12 * 60..=14 * 60).contains(&offset), "{offset}");
 
         let mut random = [0u8; 16];
         fill_random(&mut random).unwrap();
