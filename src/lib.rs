@@ -2,6 +2,7 @@ pub mod codec;
 pub mod error;
 pub mod repo;
 pub mod store;
+pub mod suggest;
 pub mod text;
 pub mod update;
 pub mod win;

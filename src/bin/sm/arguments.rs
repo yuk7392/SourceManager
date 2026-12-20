@@ -3,9 +3,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use sourcemanager::Result;
+use sourcemanager::suggest::closest;
 
 use crate::command::{Command, Takes, misused};
-use crate::suggest::closest;
 
 pub const SEPARATOR: &str = "--";
 pub const HELP_NAMES: [&str; 2] = ["--help", "-h"];
@@ -27,6 +27,27 @@ pub struct Arguments {
     words: Vec<OsString>,
     files: Vec<OsString>,
 }
+
+const ONE_STEP: &str = "\n저장할 파일을 따로 고르는 단계가 없습니다.";
+const ALL_CHANGES: &str = "\n바뀐 파일은 모두 저장되므로 -a 없이 실행하세요: sm commit -m \"설명\"";
+const HABITS_FROM_GIT: &[(&str, &str, &str)] = &[
+    ("commit", "-a", ALL_CHANGES),
+    ("commit", "--all", ALL_CHANGES),
+    (
+        "commit",
+        "--amend",
+        "\n방금 한 저장을 고치려면 sm undo로 취소한 뒤 다시 저장하세요.",
+    ),
+    ("diff", "--staged", ONE_STEP),
+    ("diff", "--cached", ONE_STEP),
+    ("restore", "--staged", ONE_STEP),
+    ("restore", "--source", "\n혹시 이것인가요?  --from"),
+    (
+        "merge",
+        "--abort",
+        "\n병합을 그만두려면 sm undo를 실행하세요. 몇 번 실행할지는 sm status에 나옵니다.",
+    ),
+];
 
 enum Typed {
     Option(&'static Opt, Option<OsString>),
@@ -200,7 +221,12 @@ fn recognize(command: &Command, typed: &OsStr) -> Result<Typed> {
     let digits = &typed[1..];
     let is_count = digits.bytes().all(|byte| byte.is_ascii_digit());
     let names = command.options.iter().map(|option| option.name);
-    let hint = if is_count && command.options.iter().any(|option| option.name == "-n") {
+    let habit = HABITS_FROM_GIT
+        .iter()
+        .find(|(where_typed, option, _)| *where_typed == command.name && *option == name);
+    let hint = if let Some((_, _, answer)) = habit {
+        (*answer).to_owned()
+    } else if is_count && command.options.iter().any(|option| option.name == "-n") {
         format!("\n혹시 이것인가요?  -n {digits}")
     } else if let Some(similar) = closest(&name, names) {
         format!("\n혹시 이것인가요?  {similar}")

@@ -1,7 +1,4 @@
-pub fn closest(
-    typed: &str,
-    candidates: impl IntoIterator<Item = &'static str>,
-) -> Option<&'static str> {
+pub fn closest<'a>(typed: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let typed = typed.to_lowercase();
     let most = match typed.trim_start_matches('-').chars().count() {
         0..=1 => 0,
@@ -11,7 +8,7 @@ pub fn closest(
     };
     candidates
         .into_iter()
-        .map(|candidate| (distance(&typed, candidate), candidate))
+        .map(|candidate| (distance(&typed, &candidate.to_lowercase()), candidate))
         .filter(|(distance, _)| *distance <= most)
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, candidate)| candidate)
@@ -59,6 +56,7 @@ mod tests {
         assert_eq!(find("STATUS"), Some("status"));
         assert_eq!(find("brnach"), Some("branch"));
         assert_eq!(find("lgo"), Some("log"));
+        assert_eq!(closest("faeture", ["main", "Feature"]), Some("Feature"));
         assert_eq!(find("foo"), None);
         assert_eq!(find("frobnicate"), None);
         assert_eq!(find("x"), None);

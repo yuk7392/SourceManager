@@ -39,6 +39,7 @@ pub use undo::{UndoEntry, UndoOutcome};
 pub use verify::{Affected, Owner, VerifyReport};
 
 use crate::store::{Branch, Commit, Id, Op, OpKind, State, Store, Timestamp, Writer};
+use crate::suggest::closest;
 use crate::work::Surveying;
 use crate::wpath::WPath;
 use crate::{Error, Result, win, work};
@@ -258,13 +259,16 @@ fn branch_mut<'a>(state: &'a mut State, name: &str) -> Result<&'a mut Branch> {
         .branches
         .iter_mut()
         .find(|branch| branch.name == name)
-        .ok_or_else(|| no_such_branch(name))
+        .ok_or_else(|| Error::damaged(format!("기록에 브랜치가 없습니다: {name}")))
 }
 
-fn no_such_branch(name: &str) -> Error {
-    Error::stopped(format!(
-        "그런 브랜치가 없습니다: {name}\n`sm branch`로 이름을 확인하세요."
-    ))
+fn no_such_branch(state: &State, name: &str) -> Error {
+    let names = state.branches.iter().map(|branch| branch.name.as_str());
+    let hint = match closest(name, names) {
+        Some(similar) => format!("혹시 이것인가요?  {similar}"),
+        None => "`sm branch`로 이름을 확인하세요.".to_owned(),
+    };
+    Error::stopped(format!("그런 브랜치가 없습니다: {name}\n{hint}"))
 }
 
 fn head_commit(state: &State) -> Result<Id> {

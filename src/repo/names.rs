@@ -94,7 +94,9 @@ fn find_base(store: &Store, state: &State, name: &str) -> Result<Id> {
     };
     if let Some(commit) = found {
         return if commit.is_none() {
-            Err(Error::stopped(format!("아직 commit이 없습니다: {name}")))
+            Err(Error::stopped(
+                "아직 commit이 없습니다.\n첫 저장을 하려면: sm commit -m \"첫 저장\"",
+            ))
         } else {
             Ok(commit)
         };

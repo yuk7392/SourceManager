@@ -66,7 +66,7 @@ impl Repo {
         let store = transaction.writer();
         let mut state = transaction.state().clone();
         let branch = find_branch(&state, name)
-            .ok_or_else(|| no_such_branch(name))?
+            .ok_or_else(|| no_such_branch(&state, name))?
             .clone();
         if is_same(&branch.name, &state.current) {
             return Err(Error::stopped(format!(

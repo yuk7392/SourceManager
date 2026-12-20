@@ -199,3 +199,86 @@ fn short_names_mean_the_same_files() {
         assert_eq!(fs::read(&file).unwrap(), b"1\n", "{dir:?} {typed}");
     }
 }
+
+#[test]
+fn habits_from_git_are_answered() {
+    let project = Project::with_commit("cli-habits");
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["reset", "--hard"], &["sm undo  (", "sm restore  ("]),
+        (&["checkout", "a.txt"], &["sm switch  (", "sm restore  ("]),
+        (
+            &["revert", "HEAD"],
+            &[
+                "commit 하나만 골라 취소하는 명령은 없습니다",
+                "sm undo  (",
+                "sm restore  (",
+            ],
+        ),
+        (&["version"], &["sm --version"]),
+        (&["-v"], &["sm --version"]),
+        (&["commit", "-a", "-m", "x"], &["-a 없이"]),
+        (&["commit", "-am", "x"], &["-am", "-a 없이"]),
+        (&["commit", "--amend"], &["sm undo"]),
+        (&["diff", "--staged"], &["따로 고르는 단계", "sm diff"]),
+        (&["restore", "--staged", "a.txt"], &["따로 고르는 단계"]),
+        (&["restore", "--source=HEAD", "a.txt"], &["  --from"]),
+        (&["merge", "--abort"], &["sm undo", "sm status"]),
+        (
+            &["clone", "https://example.invalid/a.git", "b"],
+            &["인터넷 주소", "sm backup"],
+        ),
+        (
+            &["clone", "https://example.invalid/a.git"],
+            &["인터넷 주소"],
+        ),
+    ];
+    for (typed, wanted) in cases {
+        has(&project.misused(typed), wanted);
+    }
+
+    assert!(project.status().is_empty());
+}
+
+#[test]
+fn a_branch_that_is_not_there_is_answered_by_what_was_meant() {
+    let project = Project::with_commit("cli-switch-hints");
+    project.ok(&["branch", "Feature"]);
+    let said = project.stopped(&["switch", "faeture"]);
+    has(
+        &said,
+        &["혹시 이것인가요?  Feature", "sm switch -c faeture"],
+    );
+    has(
+        &project.stopped(&["branch", "-d", "featur"]),
+        &["혹시 이것인가요?  Feature"],
+    );
+    let id = project.ok(&["log"])[..8].to_owned();
+    for name in [id.as_str(), "HEAD~0"] {
+        let said = project.stopped(&["switch", name]);
+        has(
+            &said,
+            &[
+                &format!("sm restore . --from {name}"),
+                &format!("sm branch <이름> {name}"),
+            ],
+        );
+        assert!(!said.contains("-c"), "{said}");
+    }
+
+    let said = project.stopped(&["switch", "a b"]);
+    has(&said, &["그런 브랜치가 없습니다: a b", "`sm branch`"]);
+    assert!(!said.contains("-c"), "{said}");
+}
+
+#[test]
+fn before_the_first_commit_the_way_to_it_is_told() {
+    let project = Project::new("cli-first");
+    project.write("a.txt", "1\n");
+    for typed in [["show"].as_slice(), &["branch", "b"], &["log", "HEAD"]] {
+        let said = project.stopped(typed);
+        has(
+            &said,
+            &["아직 commit이 없습니다.\n", "sm commit -m \"첫 저장\""],
+        );
+    }
+}

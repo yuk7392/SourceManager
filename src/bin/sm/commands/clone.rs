@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use sourcemanager::Result;
 use sourcemanager::repo::Repo;
 use sourcemanager::win::show_path;
@@ -24,6 +26,16 @@ pub const COMMAND: Command = Command {
 
 fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let paths = arguments.word_paths();
+    let is_address = |path: &PathBuf| {
+        let text = path.to_string_lossy();
+        text.contains("://") || text.starts_with("git@")
+    };
+    if paths.first().is_some_and(is_address) {
+        return Err(misused(
+            "인터넷 주소에서는 받을 수 없습니다. sm clone은 sm backup으로 만든 사본을 되살립니다.",
+        ));
+    }
+
     let [copy, target] = paths.as_slice() else {
         return Err(misused("백업 사본과 새 폴더를 차례로 적으세요."));
     };

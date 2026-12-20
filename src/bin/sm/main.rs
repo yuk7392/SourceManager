@@ -6,7 +6,6 @@ mod conflicts;
 mod fields;
 mod records;
 mod screen;
-mod suggest;
 mod time;
 mod words;
 
@@ -65,7 +64,7 @@ fn without_command(typed: &[OsString], screen: &mut Screen) -> Result<Ending> {
         return Ok(Ending::Finished);
     };
     let name = name.to_string_lossy();
-    if name == "--version" {
+    if name == commands::VERSION_NAME {
         screen.line(format!("sm {}", update::Version::current()));
         return Ok(Ending::Finished);
     }

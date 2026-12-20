@@ -2,9 +2,10 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::branch::refuse_to_leave_merge;
 use super::commit::refuse_large_files;
+use super::names::{check_branch_name, find_commit};
 use super::transaction::{Plan, steps_to};
 use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
-use crate::store::{Id, Ref, Store};
+use crate::store::{Id, Ref, State, Store};
 use crate::text::ignore::IgnoreSet;
 use crate::work::{IGNORE_FILES, Listing, Step, diff_trees, find_in_tree, read_tree, write_tree};
 use crate::wpath::{WPath, quote_for_shell};
@@ -27,13 +28,7 @@ impl Repo {
         let store = transaction.writer();
         let mut state = transaction.state().clone();
         let target = find_branch(&state, name)
-            .ok_or_else(|| {
-                let message = no_such_branch(name).message;
-                Error::stopped(format!(
-                    "{message}\n새로 만들며 옮기려면: sm switch -c {}",
-                    quote_for_shell(name.to_owned())
-                ))
-            })?
+            .ok_or_else(|| explain_missing(store, &state, name))?
             .clone();
         if target.name == state.current {
             return Err(Error::stopped(format!(
@@ -109,6 +104,26 @@ impl Repo {
         })?;
         Ok(outcome)
     }
+}
+
+fn explain_missing(store: &Store, state: &State, name: &str) -> Error {
+    let typed = quote_for_shell(name.to_owned());
+    if find_commit(store, state, name).is_ok() {
+        return Error::stopped(format!(
+            "commit으로는 옮길 수 없고 브랜치로만 옮깁니다: {name}\n\
+             그때의 파일을 가져오려면: sm restore . --from {typed}\n\
+             거기서 갈라지는 브랜치를 만들려면: sm branch <이름> {typed}"
+        ));
+    }
+
+    let mut error = no_such_branch(state, name);
+    if check_branch_name(state, name).is_ok() {
+        error
+            .message
+            .push_str(&format!("\n새로 만들며 옮기려면: sm switch -c {typed}"));
+    }
+
+    error
 }
 
 fn new_files_taken_away(listing: &Listing, steps: &[Step]) -> Vec<WPath> {
