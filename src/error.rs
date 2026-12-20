@@ -11,6 +11,7 @@ pub enum ErrorKind {
     Usage,
     Io,
     Damaged,
+    Unsettled,
 }
 
 #[derive(Debug, Clone)]

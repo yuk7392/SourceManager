@@ -7,22 +7,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::content::{lock, split};
-use super::files::cut_after;
-use super::head::{Head, Journal, write_head, write_journal};
+use super::files::{cut_after, flush_data_dir};
+use super::head::{
+    Head, Journal, align_sheets, confirm_journal, place_journal, prepare_journal, write_head,
+};
 use super::index::Entry;
 use super::layout::{
     Layout, ProjectId, acquire_lock, at, create_dir, format_text, read_format, remove_if_present,
     remove_tree_if_present, retry, show, write_at,
 };
 use super::message;
-use super::object::{Id, Kind, Object, Ref};
+use super::object::{Id, Kind, Object, Op, Ref};
 use super::record::{Packed, Position, file_header};
 use super::{Attempt, JournalState, Store, failpoint};
-use crate::{Error, Result, win};
+use crate::{Error, ErrorKind, Result, win};
 
 pub struct Writer {
     store: Store,
     session_start: Position,
+    interrupted: Option<Journal>,
+    unsettled: Option<Error>,
     known_intact: Mutex<HashSet<Id>>,
     tmp_prefix: u32,
     tmp_count: AtomicU64,
@@ -66,12 +70,8 @@ impl Writer {
             remove_if_present(&path).map_err(at(&path))?;
         }
 
-        for dir in [layout.index_dir(), layout.tmp_dir()] {
-            create_dir(&dir)?;
-        }
-
-        store.index.delete_unused_files();
-        cut_after(&layout, appender_end(&store))?;
+        prepare_for_writing(&store)?;
+        create_dir(&layout.tmp_dir())?;
         empty_dir(&layout.tmp_dir());
         Self::around(store, lock)
     }
@@ -81,6 +81,11 @@ impl Writer {
         win::fill_random(&mut prefix)?;
         Ok(Self {
             session_start: appender_end(&store),
+            interrupted: match store.journal {
+                JournalState::Interrupted(journal) => Some(journal),
+                _ => None,
+            },
+            unsettled: None,
             store,
             known_intact: Mutex::default(),
             tmp_prefix: u32::from_le_bytes(prefix),
@@ -147,52 +152,111 @@ impl Writer {
         lock(&self.store.appender).flush()
     }
 
-    fn flushed_end_with(&self, op: &Id) -> Result<Position> {
-        let is_op = matches!(self.store.index.find(op), Ok(Some(entry)) if entry.kind == Kind::Op);
-        if !is_op {
-            return Err(message::internal("저장하지 않은 작업 기록"));
-        }
-
+    fn flushed_end(&self) -> Result<Position> {
         let mut appender = lock(&self.store.appender);
         appender.flush()?;
         Ok(appender.end())
     }
 
-    pub fn write_journal(&mut self, op: &Id) -> Result<()> {
-        let journal = Journal {
-            op: *op,
-            end: self.flushed_end_with(op)?,
-        };
-        if journal.is_finished(&self.store.head) {
-            return Err(message::internal("이미 공개한 작업 기록"));
+    fn check_settled(&self) -> Result<()> {
+        match &self.unsettled {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn check_follows(&self, op: &Id, previous: &Id) -> Result<()> {
+        let is_op = matches!(self.store.index.find(op), Ok(Some(entry)) if entry.kind == Kind::Op);
+        if !is_op {
+            return Err(message::internal("저장하지 않은 작업 기록"));
         }
 
-        let temporary = self.new_tmp_path();
-        write_journal(&self.store.layout, &self.store.project, &temporary, journal)?;
-        self.store.journal = JournalState::Running(journal);
+        if self.store.read::<Op>(op)?.previous != *previous {
+            return Err(message::internal("순서에 맞지 않는 작업 기록"));
+        }
+
         Ok(())
     }
 
+    fn pending(&self) -> Option<Journal> {
+        match self.store.journal {
+            JournalState::Running(journal) if !journal.is_finished(&self.store.head) => {
+                Some(journal)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn write_journal(&mut self, op: &Id) -> Result<()> {
+        self.check_settled()?;
+        if self.pending().is_some() {
+            return Err(message::internal("이미 진행 중인 작업 기록"));
+        }
+
+        let previous = self.interrupted.map_or(self.store.head.op, |cut| cut.op);
+        self.check_follows(op, &previous)?;
+        let journal = Journal {
+            op: *op,
+            end: self.flushed_end()?,
+        };
+        let placed = self.replace_journal(journal, JournalState::Running(journal));
+        if placed.is_err() && self.pending().is_some() {
+            let _ = self.clear_journal();
+        }
+
+        placed
+    }
+
+    fn replace_journal(&mut self, journal: Journal, state: JournalState) -> Result<()> {
+        let prepared = prepare_journal(&self.new_tmp_path(), &self.store.project, journal)?;
+        place_journal(&self.store.layout, &prepared)?;
+        self.store.journal = state;
+        confirm_journal(&self.store.layout, &prepared)
+    }
+
     pub fn publish(&mut self, op: &Id) -> Result<()> {
+        self.check_settled()?;
+        match self.pending() {
+            Some(journal) if journal.op == *op => {}
+            None if self.interrupted.is_none() => self.check_follows(op, &self.store.head.op)?,
+            _ => return Err(message::internal("순서에 맞지 않는 공개")),
+        }
+
         let head = Head {
             sequence: self.store.head.sequence + 1,
-            end: self.flushed_end_with(op)?,
+            end: self.flushed_end()?,
             op: *op,
         };
-        write_head(&self.store.layout, &self.store.project, head)?;
+        if let Err(error) = write_head(&self.store.layout, &self.store.project, head) {
+            if error.kind == ErrorKind::Unsettled {
+                self.unsettled = Some(error.clone());
+            }
+
+            return Err(error);
+        }
+
         self.store.head = head;
+        self.interrupted = None;
         Ok(())
     }
 
     pub fn clear_journal(&mut self) -> Result<()> {
-        let journal = match self.store.journal {
-            JournalState::Running(journal) | JournalState::Interrupted(journal) => journal,
-            JournalState::Clean | JournalState::Damaged => return Ok(()),
-        };
+        self.check_settled()?;
+        if !matches!(self.store.journal, JournalState::Running(_)) {
+            return Ok(());
+        }
+
+        let is_rollback = self.pending().is_some();
+        if let Some(interrupted) = self.interrupted.filter(|_| is_rollback) {
+            return self.replace_journal(interrupted, JournalState::Interrupted(interrupted));
+        }
+
         failpoint::hit(failpoint::JOURNAL_BEFORE_DELETE);
         let path = self.store.layout.journal();
-        remove_if_present(&path).map_err(at(&path))?;
-        if !journal.is_finished(&self.store.head) {
+        failpoint::error_at(failpoint::JOURNAL_DELETE)
+            .and_then(|()| remove_if_present(&path))
+            .map_err(at(&path))?;
+        if is_rollback {
             let _ = win::flush_dir(self.store.layout.root());
         }
 
@@ -206,18 +270,19 @@ impl Writer {
     }
 
     pub fn finish(mut self) {
-        let is_finished = match self.store.journal {
-            JournalState::Running(journal) | JournalState::Interrupted(journal) => {
-                journal.is_finished(&self.store.head)
-            }
-            JournalState::Clean | JournalState::Damaged => false,
-        };
-        if is_finished {
+        if self.pending().is_none() {
             let _ = self.clear_journal();
         }
 
         self.save_index();
     }
+}
+
+pub fn prepare_for_writing(store: &Store) -> Result<()> {
+    align_sheets(&store.layout, &store.project, store.head)?;
+    create_dir(&store.layout.index_dir())?;
+    store.index.delete_unused_files();
+    cut_after(&store.layout, appender_end(store))
 }
 
 fn appender_end(store: &Store) -> Position {
@@ -274,6 +339,7 @@ pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
     create_dir(&layout.data_dir())?;
     create_dir(&layout.index_dir())?;
     write_new(&layout.data_file(0), &file_header(0, 0, project))?;
+    flush_data_dir(layout).map_err(at(&layout.data_dir()))?;
     Ok(lock)
 }
 

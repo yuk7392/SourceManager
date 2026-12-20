@@ -323,6 +323,11 @@ mod tests {
     }
 
     fn put_op(writer: &Writer, command: String) -> Result<Id> {
+        let state = writer.put(&State {
+            current: "main".into(),
+            branches: Vec::new(),
+            merge: None,
+        })?;
         writer.put(&Op {
             previous: writer.head().op,
             kind: OpKind::Normal,
@@ -333,7 +338,7 @@ mod tests {
             command,
             message: String::new(),
             state_before: Id::NONE,
-            state_after: Id::NONE,
+            state_after: state,
             target: Id::NONE,
             below: Id::NONE,
             redo_below: Id::NONE,
@@ -572,6 +577,24 @@ mod tests {
         let mirror = source.mirror_to(&copy).unwrap();
         let report = mirror.check(&mut |_, _| {}).unwrap();
         assert_eq!(lost_ids(&report).len(), entries.len() - 1);
+    }
+
+    #[test]
+    fn every_failure_after_the_first_gives_the_same_reason() {
+        let temp = TempDir::new("same-reason");
+        create_with_texts(&temp.root(), record::FILE_LIMIT);
+        let writer = Writer::open(&temp.root()).unwrap();
+        fs::create_dir(writer.layout.data_file(1)).unwrap();
+        lock(&writer.appender).set_file_limit(100);
+        writer.put_file(&mut &b"fills the buffer"[..]).unwrap();
+        let first = writer.flush().unwrap_err();
+        let expected = writer.layout.data_file(1);
+        assert!(first.message.ends_with(&layout::show(&expected)), "{first}");
+        for number in 0..3u8 {
+            let next = writer.put_file(&mut &[number][..]).unwrap_err();
+            assert_eq!(next.message, first.message);
+            assert_eq!(writer.flush().unwrap_err().message, first.message);
+        }
     }
 
     #[test]

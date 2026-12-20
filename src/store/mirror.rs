@@ -3,12 +3,12 @@ use std::path::Path;
 
 use super::check::CheckReport;
 use super::failpoint;
-use super::files::cut_after;
+use super::files::flush_data_dir;
 use super::head::{Head, write_head};
-use super::layout::{Layout, acquire_lock, at, create_dir, read_format, show, write_at};
+use super::layout::{Layout, acquire_lock, at, read_format, show, write_at};
 use super::message;
 use super::record::{Position, read_fully};
-use super::writer::{begin_new, finish_new};
+use super::writer::{begin_new, finish_new, prepare_for_writing};
 use super::{JournalState, Store};
 use crate::{Error, Result, win};
 
@@ -72,9 +72,7 @@ impl Store {
             )));
         }
 
-        create_dir(&layout.index_dir())?;
-        target.index.delete_unused_files();
-        cut_after(&layout, target.head.end)?;
+        prepare_for_writing(&target)?;
         Ok(Mirror {
             source: self,
             target,
@@ -167,6 +165,10 @@ impl Mirror<'_> {
 
         failpoint::hit(failpoint::DATA_BEFORE_FLUSH);
         win::flush_file(&target).map_err(at(&path))?;
+        if from == 0 {
+            flush_data_dir(&self.target.layout).map_err(at(&path))?;
+        }
+
         failpoint::hit(failpoint::DATA_AFTER_FLUSH);
         Ok(())
     }

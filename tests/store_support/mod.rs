@@ -281,6 +281,7 @@ pub fn child(test: &str, root: &Path) -> Command {
         .args(["--exact", test, "--ignored", "--nocapture"])
         .env("SM_TEST_ROOT", root)
         .env_remove("SM_FAILPOINT")
+        .env_remove("SM_IO_ERROR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

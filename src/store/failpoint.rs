@@ -1,31 +1,47 @@
-pub const DATA_PARTIAL: &str = "data-partial";
-pub const DATA_BEFORE_FLUSH: &str = "data-before-flush";
-pub const DATA_AFTER_FLUSH: &str = "data-after-flush";
-pub const JOURNAL_TEMPORARY: &str = "journal-temporary";
-pub const JOURNAL_PLACED: &str = "journal-placed";
-pub const HEAD_FIRST_HALF: &str = "head-first-half";
-pub const HEAD_FIRST: &str = "head-first";
-pub const HEAD_SECOND: &str = "head-second";
-pub const JOURNAL_BEFORE_DELETE: &str = "journal-before-delete";
-pub const JOURNAL_AFTER_DELETE: &str = "journal-after-delete";
-pub const INDEX_PARTIAL: &str = "index-partial";
+use std::io;
+
+macro_rules! named_points {
+    ($list:ident: $($constant:ident = $name:literal,)*) => {
+        $(pub const $constant: &str = $name;)*
+        const $list: &[&str] = &[$($name),*];
+    };
+}
+
+named_points! { DEATHS:
+    DATA_PARTIAL = "data-partial",
+    DATA_BEFORE_FLUSH = "data-before-flush",
+    DATA_AFTER_FLUSH = "data-after-flush",
+    JOURNAL_TEMPORARY = "journal-temporary",
+    JOURNAL_PLACED = "journal-placed",
+    HEAD_FIRST_HALF = "head-first-half",
+    HEAD_FIRST = "head-first",
+    HEAD_SECOND = "head-second",
+    JOURNAL_BEFORE_DELETE = "journal-before-delete",
+    JOURNAL_AFTER_DELETE = "journal-after-delete",
+    INDEX_PARTIAL = "index-partial",
+}
+
+named_points! { ERRORS:
+    DATA_WRITE = "data-write",
+    DATA_CONFIRM = "data-confirm",
+    DATA_DIR_CONFIRM = "data-dir-confirm",
+    JOURNAL_WRITE = "journal-write",
+    JOURNAL_PLACE = "journal-place",
+    JOURNAL_CONFIRM = "journal-confirm",
+    JOURNAL_DELETE = "journal-delete",
+    HEAD_OPEN = "head-open",
+    HEAD_CONFIRM = "head-confirm",
+    HEAD_REVERT = "head-revert",
+}
 
 pub const EXIT_CODE: u32 = 86;
 
 pub fn names() -> &'static [&'static str] {
-    &[
-        DATA_PARTIAL,
-        DATA_BEFORE_FLUSH,
-        DATA_AFTER_FLUSH,
-        JOURNAL_TEMPORARY,
-        JOURNAL_PLACED,
-        HEAD_FIRST_HALF,
-        HEAD_FIRST,
-        HEAD_SECOND,
-        JOURNAL_BEFORE_DELETE,
-        JOURNAL_AFTER_DELETE,
-        INDEX_PARTIAL,
-    ]
+    DEATHS
+}
+
+pub fn error_names() -> &'static [&'static str] {
+    ERRORS
 }
 
 pub fn hit(name: &str) {
@@ -64,5 +80,30 @@ pub fn is_due(name: &str) -> bool {
             REACHED.fetch_add(1, Ordering::SeqCst) + 1 == *count
         }
         _ => false,
+    }
+}
+
+#[cfg(not(feature = "failpoints"))]
+#[inline(always)]
+pub fn error_at(_name: &str) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+pub fn error_at(name: &str) -> io::Result<()> {
+    use std::sync::OnceLock;
+
+    static FAILING: OnceLock<Vec<String>> = OnceLock::new();
+
+    let failing = FAILING.get_or_init(|| {
+        let setting = std::env::var("SM_IO_ERROR").unwrap_or_default();
+        setting.split(',').map(str::to_owned).collect()
+    });
+    if failing.iter().any(|failing| failing == name) {
+        Err(io::Error::from_raw_os_error(
+            crate::win::ERROR_DEVICE_NOT_CONNECTED,
+        ))
+    } else {
+        Ok(())
     }
 }

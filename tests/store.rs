@@ -883,3 +883,92 @@ fn killing_at_random_moments_loses_nothing() {
 
     assert!(total > 25, "{total}");
 }
+
+#[test]
+fn a_failed_undo_of_an_interrupted_command_keeps_it_interrupted() {
+    let temp = TempDir::new("undo-fails");
+    create(&temp.root(), "init", &small_files("a", 5));
+    let files = small_files("cut", 200);
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let cut = record(&writer, "cut", &files).unwrap();
+    writer.write_journal(&cut).unwrap();
+    drop(writer);
+
+    for round in 0..2 {
+        let mut writer = Writer::open(&temp.root()).unwrap();
+        let undo = record(&writer, &format!("undo{round}"), &small_files("u", 3)).unwrap();
+        writer.write_journal(&undo).unwrap();
+        writer.clear_journal().unwrap();
+        assert!(
+            matches!(writer.journal(), JournalState::Interrupted(journal) if journal.op == cut)
+        );
+        writer.clear_journal().unwrap();
+        drop(writer);
+
+        drop(Writer::open(&temp.root()).unwrap());
+        let store = Store::open(&temp.root()).unwrap();
+        assert!(matches!(store.journal(), JournalState::Interrupted(journal) if journal.op == cut));
+        assert_holds(&store, &cut, &files);
+        assert_intact(&store);
+    }
+
+    assert!(settle(&temp.root()));
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Clean);
+    assert_eq!(history(&store), ["init", "cut", "undo"]);
+}
+
+#[test]
+fn only_the_next_op_in_line_is_accepted() {
+    let temp = TempDir::new("order");
+    let first = create(&temp.root(), "init", &Vec::new());
+    let second = append(&temp.root(), "second", &Vec::new());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let late = record_after(&writer, first, "late", &Vec::new()).unwrap();
+    assert!(writer.publish(&late).is_err());
+    assert!(writer.write_journal(&late).is_err());
+    assert!(!temp.root().join("journal").exists());
+
+    let cut = record(&writer, "cut", &Vec::new()).unwrap();
+    let other = record(&writer, "other", &Vec::new()).unwrap();
+    writer.write_journal(&cut).unwrap();
+    assert!(writer.publish(&other).is_err());
+    assert!(writer.write_journal(&other).is_err());
+    drop(writer);
+
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    assert!(writer.publish(&cut).is_err());
+    let beside = record_after(&writer, second, "beside", &Vec::new()).unwrap();
+    assert!(writer.write_journal(&beside).is_err());
+    let undo = record_after(&writer, cut, "undo", &Vec::new()).unwrap();
+    assert!(writer.publish(&undo).is_err());
+    writer.write_journal(&undo).unwrap();
+    writer.publish(&undo).unwrap();
+    let next = record(&writer, "next", &Vec::new()).unwrap();
+    writer.write_journal(&next).unwrap();
+    writer.publish(&next).unwrap();
+    writer.finish();
+    assert_eq!(
+        history(&Store::open(&temp.root()).unwrap()),
+        ["init", "second", "cut", "undo", "next"]
+    );
+}
+
+#[test]
+fn a_head_that_lags_behind_is_brought_up_before_writing() {
+    let temp = TempDir::new("stale-head");
+    create(&temp.root(), "init", &small_files("a", 5));
+    let paths = ["head.a", "head.b"].map(|name| temp.root().join(name));
+    let old = fs::read(&paths[0]).unwrap();
+    append(&temp.root(), "next", &small_files("b", 5));
+    let new = fs::read(&paths[0]).unwrap();
+    for path in &paths {
+        for damage in [old.clone(), vec![0; 108], Vec::new()] {
+            fs::write(path, damage).unwrap();
+            assert!(Store::open(&temp.root()).is_ok());
+            drop(Writer::open(&temp.root()).unwrap());
+            assert!(fs::read(&paths[0]).unwrap() == new);
+            assert!(fs::read(&paths[1]).unwrap() == new);
+        }
+    }
+}

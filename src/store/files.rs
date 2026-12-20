@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -107,7 +108,8 @@ pub struct Appender {
     written: u64,
     buffer: Vec<u8>,
     unflushed: Vec<(u32, File)>,
-    is_failed: bool,
+    has_new_file: bool,
+    failure: Option<Error>,
 }
 
 impl Appender {
@@ -120,7 +122,8 @@ impl Appender {
             written: end.offset,
             buffer: Vec::new(),
             unflushed: Vec::new(),
-            is_failed: false,
+            has_new_file: false,
+            failure: None,
         }
     }
 
@@ -157,13 +160,9 @@ impl Appender {
     }
 
     fn check_usable(&self) -> Result<()> {
-        if self.is_failed {
-            Err(Error::new(
-                crate::ErrorKind::Io,
-                "앞에서 기록을 쓰지 못해 이어 쓸 수 없습니다.",
-            ))
-        } else {
-            Ok(())
+        match &self.failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(()),
         }
     }
 
@@ -178,6 +177,7 @@ impl Appender {
             ..Position::START
         };
         self.written = 0;
+        self.has_new_file = true;
         Ok(())
     }
 
@@ -193,9 +193,10 @@ impl Appender {
         }
 
         let path = self.layout.data_file(self.end.file);
-        let written = self.write_buffer();
-        self.is_failed = written.is_err();
-        written.map_err(at(&path))?;
+        if let Err(error) = self.write_buffer() {
+            return Err(self.fail(&path, error));
+        }
+
         self.written += self.buffer.len() as u64;
         if self.buffer.capacity() > 2 * BUFFER_LIMIT {
             self.buffer = Vec::new();
@@ -228,7 +229,28 @@ impl Appender {
             failpoint::die();
         }
 
+        failpoint::error_at(failpoint::DATA_WRITE)?;
         write_at(file, self.written, &self.buffer)
+    }
+
+    fn fail(&mut self, path: &Path, error: io::Error) -> Error {
+        let failure = at(path)(error);
+        self.failure = Some(failure.clone());
+        failure
+    }
+
+    fn confirm(&self) -> std::result::Result<(), (PathBuf, io::Error)> {
+        for (number, file) in &self.unflushed {
+            failpoint::error_at(failpoint::DATA_CONFIRM)
+                .and_then(|()| win::flush_file(file))
+                .map_err(|error| (self.layout.data_file(*number), error))?;
+        }
+
+        if self.has_new_file {
+            flush_data_dir(&self.layout).map_err(|error| (self.layout.data_dir(), error))?;
+        }
+
+        Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -238,17 +260,20 @@ impl Appender {
         }
 
         failpoint::hit(failpoint::DATA_BEFORE_FLUSH);
-        for (number, file) in &self.unflushed {
-            if let Err(error) = win::flush_file(file) {
-                self.is_failed = true;
-                return Err(at(&self.layout.data_file(*number))(error));
-            }
+        if let Err((path, error)) = self.confirm() {
+            return Err(self.fail(&path, error));
         }
 
         self.unflushed.clear();
+        self.has_new_file = false;
         failpoint::hit(failpoint::DATA_AFTER_FLUSH);
         Ok(())
     }
+}
+
+pub fn flush_data_dir(layout: &Layout) -> io::Result<()> {
+    failpoint::error_at(failpoint::DATA_DIR_CONFIRM)?;
+    win::flush_dir(&layout.data_dir())
 }
 
 pub fn cut_after(layout: &Layout, end: Position) -> Result<()> {

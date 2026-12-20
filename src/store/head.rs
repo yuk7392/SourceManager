@@ -1,4 +1,5 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
@@ -164,44 +165,77 @@ pub fn read_head(layout: &Layout, project: &ProjectId) -> Result<Head> {
 pub fn write_head(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {
     let paths = layout.heads();
     let sheets = read_sheets(layout, project)?;
-    let (first, second) = match newest(&sheets) {
+    let newest = newest(&sheets);
+    let (first, second) = match newest {
         Some((0, _)) if sheets[1] != sheets[0] => (1, 0),
         _ => (0, 1),
     };
 
     let bytes = head.to_bytes(project);
-    if let Err(error) = write_sheet(&paths[first], &bytes, true) {
-        if let Some((_, previous)) = newest(&sheets) {
-            let _ = write_sheet(&paths[first], &previous.to_bytes(project), false);
-        }
-
-        return Err(error);
+    let file = open_sheet(&paths[first]).map_err(at(&paths[first]))?;
+    if let Err(error) = publish_sheet(&file, &bytes) {
+        let is_settled = newest
+            .is_none_or(|(_, previous)| revert_sheet(&file, &previous.to_bytes(project)).is_ok());
+        return Err(if is_settled {
+            at(&paths[first])(error)
+        } else {
+            message::unsettled(&error)
+        });
     }
 
     failpoint::hit(failpoint::HEAD_FIRST);
-    if write_sheet(&paths[second], &bytes, false).is_ok() {
+    if open_sheet(&paths[second])
+        .and_then(|file| write_sheet(&file, &bytes))
+        .is_ok()
+    {
         failpoint::hit(failpoint::HEAD_SECOND);
     }
 
     Ok(())
 }
 
-fn write_sheet(path: &Path, bytes: &[u8], is_first: bool) -> Result<()> {
-    let file = retry(|| {
+pub fn align_sheets(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {
+    let sheets = read_sheets(layout, project)?;
+    for (path, sheet) in layout.heads().iter().zip(sheets) {
+        if sheet != Some(head) {
+            open_sheet(path)
+                .and_then(|file| write_sheet(&file, &head.to_bytes(project)))
+                .map_err(at(path))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn open_sheet(path: &Path) -> io::Result<File> {
+    failpoint::error_at(failpoint::HEAD_OPEN)?;
+    retry(|| {
         OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
     })
-    .map_err(at(path))?;
-    if is_first && failpoint::is_due(failpoint::HEAD_FIRST_HALF) {
-        let _ = write_at(&file, 0, &bytes[..bytes.len() / 2]);
+}
+
+fn publish_sheet(file: &File, bytes: &[u8]) -> io::Result<()> {
+    if failpoint::is_due(failpoint::HEAD_FIRST_HALF) {
+        write_at(file, 0, &bytes[..bytes.len() / 2])?;
         failpoint::die();
     }
 
-    write_at(&file, 0, bytes).map_err(at(path))?;
-    win::flush_file(&file).map_err(at(path))
+    write_sheet(file, bytes)?;
+    failpoint::error_at(failpoint::HEAD_CONFIRM)
+}
+
+fn revert_sheet(file: &File, bytes: &[u8]) -> io::Result<()> {
+    failpoint::error_at(failpoint::HEAD_REVERT)?;
+    write_sheet(file, bytes)
+}
+
+fn write_sheet(file: &File, bytes: &[u8]) -> io::Result<()> {
+    write_at(file, 0, bytes)?;
+    win::flush_file(file)
 }
 
 pub fn read_journal(layout: &Layout, project: &ProjectId) -> Result<JournalFile> {
@@ -216,19 +250,30 @@ pub fn read_journal(layout: &Layout, project: &ProjectId) -> Result<JournalFile>
     }
 }
 
-pub fn write_journal(
-    layout: &Layout,
-    project: &ProjectId,
-    temporary: &Path,
-    journal: Journal,
-) -> Result<()> {
-    let target = layout.journal();
-    let file = win::create_for_move(temporary).map_err(at(temporary))?;
-    write_at(&file, 0, &journal.to_bytes(project)).map_err(at(temporary))?;
-    win::flush_file(&file).map_err(at(temporary))?;
+pub fn prepare_journal(temporary: &Path, project: &ProjectId, journal: Journal) -> Result<File> {
+    let written = win::create_for_move(temporary).and_then(|file| {
+        failpoint::error_at(failpoint::JOURNAL_WRITE)?;
+        write_at(&file, 0, &journal.to_bytes(project))?;
+        win::flush_file(&file)?;
+        Ok(file)
+    });
+    let file = written.map_err(at(temporary))?;
     failpoint::hit(failpoint::JOURNAL_TEMPORARY);
-    retry(|| win::rename_open_file(&file, &target, true)).map_err(at(&target))?;
-    win::flush_file(&file).map_err(at(&target))?;
+    Ok(file)
+}
+
+pub fn place_journal(layout: &Layout, prepared: &File) -> Result<()> {
+    let target = layout.journal();
+    failpoint::error_at(failpoint::JOURNAL_PLACE)
+        .and_then(|()| retry(|| win::rename_open_file(prepared, &target, true)))
+        .map_err(at(&target))
+}
+
+pub fn confirm_journal(layout: &Layout, placed: &File) -> Result<()> {
+    failpoint::error_at(failpoint::JOURNAL_CONFIRM)
+        .and_then(|()| win::flush_file(placed))
+        .and_then(|()| win::flush_dir(layout.root()))
+        .map_err(at(&layout.journal()))?;
     failpoint::hit(failpoint::JOURNAL_PLACED);
     Ok(())
 }

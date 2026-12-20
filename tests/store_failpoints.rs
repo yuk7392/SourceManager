@@ -219,3 +219,211 @@ fn dying_while_mirroring_keeps_the_previous_copy() {
         assert!(deaths >= 6, "{deaths}");
     }
 }
+
+#[test]
+#[ignore = "started by other tests"]
+fn failing_child() {
+    let mut writer = Writer::open(&child_root()).unwrap();
+    let is_undo = matches!(writer.journal(), JournalState::Interrupted(_));
+    let label = if is_undo { "undo" } else { "new" };
+    let op = record(&writer, label, &small_files(label, 20)).unwrap();
+    let describe = |result: sourcemanager::Result<()>| match result {
+        Ok(()) => "ok".to_owned(),
+        Err(error) => format!("{:?}", error.kind),
+    };
+    let state = |writer: &Writer| match writer.journal() {
+        JournalState::Clean => "clean",
+        JournalState::Running(_) => "running",
+        JournalState::Interrupted(_) => "interrupted",
+        JournalState::Damaged => "damaged",
+    };
+    let written = describe(writer.write_journal(&op));
+    println!("outcome=journal {written} {}", state(&writer));
+    if written == "ok" {
+        let published = describe(writer.publish(&op));
+        println!("outcome=publish {published} {}", state(&writer));
+        let cleared = describe(writer.clear_journal());
+        println!("outcome=clear {cleared} {}", state(&writer));
+    }
+
+    writer.finish();
+}
+
+fn outcomes(root: &Path, errors: &str) -> Vec<String> {
+    let output = child("failing_child", root)
+        .env("SM_IO_ERROR", errors)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{errors}: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("outcome=").map(|(_, told)| told.to_owned()))
+        .collect()
+}
+
+fn interrupt(root: &Path) {
+    let mut writer = Writer::open(root).unwrap();
+    let cut = record(&writer, "cut", &new_files()).unwrap();
+    writer.write_journal(&cut).unwrap();
+}
+
+#[test]
+fn write_errors_never_pass_for_success_or_lose_the_interrupted_command() {
+    let cases: [(&str, &[&str], &[&str]); 9] = [
+        (
+            "head-open",
+            &["journal ok running", "publish Io running", "clear ok clean"],
+            &[
+                "journal ok running",
+                "publish Io running",
+                "clear ok interrupted",
+            ],
+        ),
+        (
+            "data-confirm",
+            &["journal Io clean"],
+            &["journal Io interrupted"],
+        ),
+        (
+            "journal-write",
+            &["journal Io clean"],
+            &["journal Io interrupted"],
+        ),
+        (
+            "journal-place",
+            &["journal Io clean"],
+            &["journal Io interrupted"],
+        ),
+        (
+            "journal-confirm",
+            &["journal Io clean"],
+            &["journal Io interrupted"],
+        ),
+        (
+            "journal-confirm,journal-delete",
+            &["journal Io running"],
+            &["journal Io interrupted"],
+        ),
+        (
+            "head-confirm",
+            &["journal ok running", "publish Io running", "clear ok clean"],
+            &[
+                "journal ok running",
+                "publish Io running",
+                "clear ok interrupted",
+            ],
+        ),
+        (
+            "head-confirm,head-revert",
+            &[
+                "journal ok running",
+                "publish Unsettled running",
+                "clear Unsettled running",
+            ],
+            &[
+                "journal ok running",
+                "publish Unsettled running",
+                "clear Unsettled running",
+            ],
+        ),
+        (
+            "data-write",
+            &["journal Io clean"],
+            &["journal Io interrupted"],
+        ),
+    ];
+    for (errors, expected, expected_undo) in cases {
+        let temp = TempDir::new(&format!("errors-{}", errors.replace(',', "-")));
+        create(&temp.root(), "old", &small_files("old", 200));
+        assert_eq!(outcomes(&temp.root(), errors), expected, "{errors}");
+        let store = Store::open(&temp.root()).unwrap();
+        let is_unknown = errors.ends_with("revert");
+        let is_left = errors.ends_with("journal-delete");
+        assert_eq!(temp.root().join("journal").exists(), is_unknown || is_left);
+        assert!(history(&store) == ["old"] || is_unknown && history(&store) == ["old", "new"]);
+        assert_intact(&store);
+        assert_eq!(settle(&temp.root()), is_left);
+
+        interrupt(&temp.root());
+        let before = history(&Store::open(&temp.root()).unwrap());
+        assert_eq!(outcomes(&temp.root(), errors), expected_undo, "{errors}");
+        let store = Store::open(&temp.root()).unwrap();
+        assert!(store.check(&mut |_, _| {}).unwrap().damages.is_empty());
+        match *store.journal() {
+            JournalState::Interrupted(journal) => {
+                assert_eq!(history(&store), before);
+                let op: sourcemanager::store::Op = store.read(&journal.op).unwrap();
+                assert_eq!(op.command, "cut", "{errors}");
+                assert_holds(&store, &journal.op, &new_files());
+            }
+            JournalState::Clean => assert!(is_unknown),
+            state => panic!("{errors}: {state:?}"),
+        }
+
+        settle(&temp.root());
+        assert_intact(&Store::open(&temp.root()).unwrap());
+    }
+}
+
+#[test]
+fn a_new_data_file_that_cannot_be_confirmed_stops_the_creation() {
+    let temp = TempDir::new("errors-data-dir");
+    let output = child("create_child", &temp.root())
+        .env("SM_IO_ERROR", failpoint::DATA_DIR_CONFIRM)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(Store::open(&temp.root()).is_err());
+    create(&temp.root(), "old", &small_files("old", 200));
+    assert_intact(&Store::open(&temp.root()).unwrap());
+}
+
+#[test]
+fn dying_while_undoing_an_interrupted_command_keeps_its_contents() {
+    for name in failpoint::names() {
+        let temp = TempDir::new(&format!("undo-{name}"));
+        create(&temp.root(), "old", &small_files("old", 200));
+        interrupt(&temp.root());
+        if !die_in("failing_child", &temp.root(), name) {
+            continue;
+        }
+
+        let store = Store::open(&temp.root()).unwrap();
+        let newest = match *store.journal() {
+            JournalState::Interrupted(journal) => journal.op,
+            _ => store.head().op,
+        };
+        assert_eq!(history_from(&store, newest)[..2], ["old", "cut"], "{name}");
+        settle(&temp.root());
+        let store = Store::open(&temp.root()).unwrap();
+        assert_eq!(history(&store)[..3], ["old", "cut", "undo"], "{name}");
+        assert_intact(&store);
+    }
+}
+
+#[test]
+#[ignore = "started by other tests"]
+fn restoring_child() {
+    let mut writer = Writer::open(&child_root()).unwrap();
+    let undo = record(&writer, "undo", &Vec::new()).unwrap();
+    writer.write_journal(&undo).unwrap();
+    writer.clear_journal().unwrap();
+}
+
+#[test]
+fn dying_while_restoring_the_interrupted_command_keeps_its_contents() {
+    for place in [failpoint::JOURNAL_TEMPORARY, failpoint::JOURNAL_PLACED] {
+        for count in 1..=2 {
+            let temp = TempDir::new(&format!("restore-{place}-{count}"));
+            create(&temp.root(), "old", &small_files("old", 20));
+            interrupt(&temp.root());
+            let name = format!("{place}:{count}");
+            assert!(die_in("restoring_child", &temp.root(), &name));
+            assert!(settle(&temp.root()));
+            let store = Store::open(&temp.root()).unwrap();
+            assert_eq!(history(&store)[..3], ["old", "cut", "undo"], "{name}");
+            assert_intact(&store);
+        }
+    }
+}
