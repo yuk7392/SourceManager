@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use crate::wpath;
 
 pub mod http;
+mod trace;
+
+pub use trace::{Deed, note};
 
 type Handle = *mut c_void;
 
@@ -354,6 +357,14 @@ pub fn file_info(file: &File) -> io::Result<FileInfo> {
     })
 }
 
+#[cfg(feature = "failpoints")]
+fn identity_and_path(file: &File) -> io::Result<(u64, PathBuf)> {
+    let mut identity = ByHandleFileInformation::default();
+    checked(unsafe { GetFileInformationByHandle(handle_of(file), &mut identity) })?;
+    let id = join_halves(identity.index_high, identity.index_low);
+    Ok((id, path_of(file)?))
+}
+
 fn basic_info(file: &File) -> io::Result<BasicInfo> {
     let mut basic = BasicInfo::default();
     checked(unsafe {
@@ -473,11 +484,15 @@ pub fn resolve_root(path: &Path) -> io::Result<PathBuf> {
         .share_mode(SHARE_ALL)
         .custom_flags(FLAG_BACKUP_SEMANTICS)
         .open(verbatim(path)?)?;
+    path_of(&root)
+}
+
+fn path_of(file: &File) -> io::Result<PathBuf> {
     let mut units = vec![0; 300];
 
     loop {
         let length = unsafe {
-            GetFinalPathNameByHandleW(handle_of(&root), units.as_mut_ptr(), units.len() as u32, 0)
+            GetFinalPathNameByHandleW(handle_of(file), units.as_mut_ptr(), units.len() as u32, 0)
         } as usize;
         if length == 0 {
             return Err(io::Error::last_os_error());
@@ -679,7 +694,9 @@ pub fn rename_open_file(file: &File, target: &Path, replace: bool) -> io::Result
     rename_in_order(file, target, replace, |flags| {
         let (buffer, size) = rename_buffer(flags, &wide);
         set_info(file, CLASS_RENAME_EX, &buffer, size)
-    })
+    })?;
+    note(Deed::Rename, file);
+    Ok(())
 }
 
 fn rename_in_order(
@@ -742,6 +759,7 @@ fn rename_open_file_legacy(file: &File, target: &Path, replace: bool) -> io::Res
 }
 
 pub fn delete_open_file(file: &File) -> io::Result<()> {
+    note(Deed::Delete, file);
     delete_in_order(file, |flags| {
         checked(unsafe {
             SetFileInformationByHandle(
@@ -794,7 +812,9 @@ pub fn delete_path(path: &Path) -> io::Result<()> {
 }
 
 pub fn flush_file(file: &File) -> io::Result<()> {
-    file.sync_all()
+    file.sync_all()?;
+    note(Deed::Flush, file);
+    Ok(())
 }
 
 pub fn flush_dir(path: &Path) -> io::Result<()> {
@@ -805,9 +825,12 @@ pub fn flush_dir(path: &Path) -> io::Result<()> {
         .open(verbatim(path)?)?;
 
     match folder.sync_all() {
-        Err(error) if is_unsupported(&error) => Ok(()),
-        flushed => flushed,
+        Err(error) if is_unsupported(&error) => {}
+        flushed => flushed?,
     }
+
+    note(Deed::Flush, &folder);
+    Ok(())
 }
 
 pub fn attributes(path: &Path) -> io::Result<u32> {

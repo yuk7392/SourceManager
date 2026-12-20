@@ -194,6 +194,7 @@ pub fn write_at(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
         written += count;
     }
 
+    win::note(win::Deed::Write, file);
     Ok(())
 }
 

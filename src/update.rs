@@ -571,6 +571,7 @@ fn download(
         }
 
         file.write_all(&part).map_err(write_failure)?;
+        win::note(win::Deed::Write, &file);
         progress(received, asset.size);
         reached("receiving");
     }
@@ -579,7 +580,7 @@ fn download(
         return Err(unchanged("새 버전을 받다가 연결이 끊겼습니다"));
     }
 
-    file.sync_all().map_err(write_failure)
+    win::flush_file(&file).map_err(write_failure)
 }
 
 fn verify(asset: &Asset, path: &Path) -> Result<File> {
@@ -2124,6 +2125,34 @@ mod tests {
             assert!(outcome.is_ok(), "{length}: {outcome:?}");
             assert_eq!(fs::read(&program).unwrap(), new);
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_new_program_is_flushed_before_it_takes_the_place() {
+        let server = Server::offering("0.2.0", new_program("sm 0.2.0"));
+        let (_folder, program, _) = folder_with_this_program();
+        let beside = Folder::new();
+        let trace = beside.0.join("trace");
+        let mut command = child_command(&program, &server, "", true);
+        let result = result_of(command.env("SM_TRACE", &trace).spawn().unwrap());
+        assert!(result.contains("Updated"), "{result}");
+        let trace = fs::read_to_string(trace).unwrap();
+        let deeds: Vec<Vec<&str>> = trace
+            .lines()
+            .map(|line| line.splitn(3, ' ').collect())
+            .collect();
+        let placing = deeds
+            .iter()
+            .position(|deed| deed[0] == "Rename" && deed[2].ends_with("\\sm.exe"))
+            .unwrap();
+        let mut history: Vec<&str> = deeds[..=placing]
+            .iter()
+            .filter(|deed| deed[1] == deeds[placing][1])
+            .map(|deed| deed[0])
+            .collect();
+        history.dedup();
+        assert_eq!(history, ["Write", "Flush", "Rename"]);
     }
 
     #[test]
