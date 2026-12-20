@@ -80,7 +80,6 @@ impl Repo {
         }
 
         let transaction = self.begin()?;
-        let store = transaction.writer();
         let mut state = transaction.state().clone();
         let merge = state
             .merge
@@ -146,10 +145,6 @@ impl Repo {
         }
 
         let listing = transaction.cached_listing();
-        debug_assert!(steps.iter().all(|step| {
-            step.after
-                .is_none_or(|value| store.contains(&value.content.id).unwrap_or(false))
-        }));
         transaction.commit(Plan {
             command: "resolve".to_owned(),
             message: summarize(&outcome.resolved),

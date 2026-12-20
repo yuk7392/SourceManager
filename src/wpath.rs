@@ -154,10 +154,6 @@ impl WPath {
         &self.0
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-
     pub fn join(&self, name: &[u8]) -> Option<Self> {
         if !is_valid_name(name) {
             return None;
@@ -202,10 +198,6 @@ impl WPath {
 
     pub fn fold(&self) -> Vec<u16> {
         fold(&self.0)
-    }
-
-    pub fn is_same_file_name(&self, other: &WPath) -> bool {
-        self == other || self.fold() == other.fold()
     }
 
     pub fn shown_from(&self, dir: &WPath) -> String {

@@ -1,5 +1,7 @@
 mod cli_support;
 
+use std::fs;
+
 use cli_support::{Project, has};
 
 fn unmarked(name: &str) -> Project {
@@ -19,6 +21,28 @@ fn unmarked(name: &str) -> Project {
     project.write("theirs-gone.txt", "main\n");
     project.ok(&["commit", "-m", "main"]);
     project
+}
+
+#[test]
+fn both_sides_can_be_taken_again_and_again() {
+    let project = unmarked("cli-both-sides");
+    project.run(&["merge", "side"]);
+    for (side, picture, theirs_gone) in [
+        ("--ours", 3, Some("main\n")),
+        ("--theirs", 2, None),
+        ("--ours", 3, Some("main\n")),
+    ] {
+        project.undoes_and_redoes(&["resolve", ".", side]);
+        assert_eq!(fs::read(project.path("picture.bin")).unwrap(), [0, picture]);
+        let is_there = project.path("theirs-gone.txt").exists();
+        assert_eq!(
+            is_there.then(|| project.read("theirs-gone.txt")).as_deref(),
+            theirs_gone
+        );
+        let is_ours_gone = !project.path("ours-gone.txt").exists();
+        assert_eq!(is_ours_gone, side == "--ours");
+        has(&project.ok(&["verify"]), &["기록이 온전합니다."]);
+    }
 }
 
 #[test]

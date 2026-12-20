@@ -317,10 +317,6 @@ impl FileInfo {
     pub fn is_dir(&self) -> bool {
         is_directory(self.attributes)
     }
-
-    pub fn is_reparse_point(&self) -> bool {
-        is_link(self.attributes)
-    }
 }
 
 fn join_halves(high: u32, low: u32) -> u64 {
@@ -393,10 +389,6 @@ pub struct DirEntry {
 impl DirEntry {
     pub fn is_dir(&self) -> bool {
         is_directory(self.attributes)
-    }
-
-    pub fn is_reparse_point(&self) -> bool {
-        is_link(self.attributes)
     }
 }
 
@@ -1371,7 +1363,7 @@ mod tests {
         make_junction(&junction, &temp.0.join("target"));
         let entries = list_dir(&temp.0, &mut DirBuffer::new()).unwrap();
         let entry = entries.iter().find(|entry| entry.name == b"j").unwrap();
-        assert!(entry.is_reparse_point());
+        assert!(is_link(entry.attributes));
         assert_eq!(entry.reparse_tag, 0xA000_0003);
         let info = file_info(&open_for_info(&junction).unwrap()).unwrap();
         assert_eq!(info.reparse_tag, 0xA000_0003);
