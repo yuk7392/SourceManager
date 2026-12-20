@@ -609,24 +609,48 @@ fn rename_buffer(flags: u32, target: &[u16]) -> (Vec<u64>, usize) {
 pub fn rename_open_file(file: &File, target: &Path, replace: bool) -> io::Result<()> {
     let mut wide = wide_null(target)?;
     wide.pop();
-    let replace_flags = if replace {
-        RENAME_REPLACE | RENAME_IGNORE_READONLY
+    rename_in_order(file, target, replace, |flags| {
+        let (buffer, size) = rename_buffer(flags, &wide);
+        set_info(file, CLASS_RENAME_EX, &buffer, size)
+    })
+}
+
+fn rename_in_order(
+    file: &File,
+    target: &Path,
+    replace: bool,
+    rename: impl FnMut(u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let (flags, ignore_readonly) = if replace {
+        (RENAME_POSIX | RENAME_REPLACE, RENAME_IGNORE_READONLY)
     } else {
-        0
+        (RENAME_POSIX, 0)
     };
 
-    for flags in [
-        RENAME_POSIX | replace_flags,
-        RENAME_POSIX | replace_flags & 1,
-    ] {
-        let (buffer, size) = rename_buffer(flags, &wide);
-        match set_info(file, CLASS_RENAME_EX, &buffer, size) {
-            Err(error) if is_unsupported(&error) => continue,
-            finished => return finished,
-        }
-    }
+    let target_is_readonly = || replace && attributes(target).is_ok_and(is_readonly);
 
-    rename_open_file_legacy(file, target, replace)
+    first_supported(flags, ignore_readonly, target_is_readonly, rename)
+        .unwrap_or_else(|| rename_open_file_legacy(file, target, replace))
+}
+
+fn first_supported(
+    flags: u32,
+    ignore_readonly: u32,
+    is_blocked_by_readonly: impl FnOnce() -> bool,
+    mut action: impl FnMut(u32) -> io::Result<()>,
+) -> Option<io::Result<()>> {
+    let mut attempt = |tried| match action(tried) {
+        Err(error) if is_unsupported(&error) => None,
+        finished => Some(finished),
+    };
+
+    attempt(flags | ignore_readonly).or_else(|| {
+        if is_blocked_by_readonly() {
+            return None;
+        }
+
+        attempt(flags)
+    })
 }
 
 fn rename_open_file_legacy(file: &File, target: &Path, replace: bool) -> io::Result<()> {
@@ -651,23 +675,24 @@ fn rename_open_file_legacy(file: &File, target: &Path, replace: bool) -> io::Res
 }
 
 pub fn delete_open_file(file: &File) -> io::Result<()> {
-    let posix = DISPOSITION_DELETE | DISPOSITION_POSIX;
-    for flags in [posix | DISPOSITION_IGNORE_READONLY, posix] {
-        let deleted = checked(unsafe {
+    delete_in_order(file, |flags| {
+        checked(unsafe {
             SetFileInformationByHandle(
                 handle_of(file),
                 CLASS_DISPOSITION_EX,
                 (&raw const flags).cast(),
                 size_of::<u32>() as u32,
             )
-        });
-        match deleted {
-            Err(error) if is_unsupported(&error) => continue,
-            finished => return finished,
-        }
-    }
+        })
+    })
+}
 
-    delete_open_file_legacy(file)
+fn delete_in_order(file: &File, delete: impl FnMut(u32) -> io::Result<()>) -> io::Result<()> {
+    let flags = DISPOSITION_DELETE | DISPOSITION_POSIX;
+    let file_is_readonly = || basic_info(file).is_ok_and(|basic| is_readonly(basic.attributes));
+
+    first_supported(flags, DISPOSITION_IGNORE_READONLY, file_is_readonly, delete)
+        .unwrap_or_else(|| delete_open_file_legacy(file))
 }
 
 fn delete_open_file_legacy(file: &File) -> io::Result<()> {
@@ -1145,6 +1170,57 @@ mod tests {
             delete(&open_for_move(&target).unwrap()).unwrap();
             assert!(!target.exists());
         }
+    }
+
+    #[test]
+    fn readonly_files_give_way_without_the_newest_flags() {
+        let temp = TempDir::new("before-1809");
+        let source = temp.0.join("source");
+        let target = temp.0.join("target");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        set_attributes(&target, ATTRIBUTE_READONLY).unwrap();
+
+        let old_windows = |newest: u32| {
+            move |flags: u32| {
+                let code = if flags & newest != 0 {
+                    ERROR_INVALID_PARAMETER
+                } else {
+                    ERROR_ACCESS_DENIED
+                };
+                Err(io::Error::from_raw_os_error(code))
+            }
+        };
+        let file = open_for_move(&source).unwrap();
+        rename_in_order(&file, &target, true, old_windows(RENAME_IGNORE_READONLY)).unwrap();
+        drop(file);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+
+        set_attributes(&target, ATTRIBUTE_READONLY).unwrap();
+        let file = open_for_move(&target).unwrap();
+        delete_in_order(&file, old_windows(DISPOSITION_IGNORE_READONLY)).unwrap();
+        drop(file);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn writable_files_keep_the_posix_form_without_the_newest_flags() {
+        let temp = TempDir::new("writable");
+        let target = temp.0.join("target");
+        fs::write(&target, b"old").unwrap();
+        let file = open_for_move(&target).unwrap();
+        let mut seen = Vec::new();
+        delete_in_order(&file, |flags| {
+            seen.push(flags);
+            match flags & DISPOSITION_IGNORE_READONLY {
+                0 => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER)),
+            }
+        })
+        .unwrap();
+
+        let posix = DISPOSITION_DELETE | DISPOSITION_POSIX;
+        assert_eq!(seen, [posix | DISPOSITION_IGNORE_READONLY, posix]);
     }
 
     #[test]
