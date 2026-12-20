@@ -22,9 +22,9 @@ pub fn place_fails() -> bool {
     static REACHED: AtomicUsize = AtomicUsize::new(0);
 
     let wanted = std::env::var("SM_PLACE_FAILS").ok();
-    wanted.is_some_and(|count| {
+    wanted.is_some_and(|counts| {
         let reached = REACHED.fetch_add(1, Ordering::SeqCst) + 1;
-        count.parse() == Ok(reached)
+        counts.split(',').any(|count| count.parse() == Ok(reached))
     })
 }
 
