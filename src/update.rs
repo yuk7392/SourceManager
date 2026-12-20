@@ -1902,11 +1902,14 @@ mod tests {
                 });
             }
 
+            while looks.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+
             let result = action();
             done.store(true, Ordering::Relaxed);
             result
         });
-        assert!(looks.into_inner() > 0);
 
         (result, missing.into_inner())
     }
