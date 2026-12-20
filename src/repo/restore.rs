@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::names::find_commit;
 use super::selection::Selection;
 use super::transaction::{Plan, steps_to};
 use super::{Change, Repo, theirs_tree, tree_of};
 use crate::store::Ref;
-use crate::work::{Step, list_files};
+use crate::work::{Listing, Step, list_files};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -54,10 +54,12 @@ impl Repo {
             )));
         }
 
+        let wanted = fit_names(&survey.listing, &selection, wanted);
         transaction.store_changed(&mut survey, |path| {
             wanted.contains_key(path) || wanted.keys().any(|inside| inside.is_inside(path))
         })?;
-        let steps = steps_to(&survey.listing, wanted);
+        let mut steps = steps_to(&survey.listing, wanted);
+        keep_attributes_of_renamed(&mut steps);
         let changes = changes_made(&steps);
         if steps.is_empty() {
             return Ok(RestoreOutcome { changes });
@@ -72,6 +74,95 @@ impl Repo {
             listing: Some(survey.listing),
         })?;
         Ok(RestoreOutcome { changes })
+    }
+}
+
+fn fit_names(
+    listing: &Listing,
+    selection: &Selection,
+    wanted: BTreeMap<WPath, Option<Ref>>,
+) -> BTreeMap<WPath, Option<Ref>> {
+    let is_present = |path: &WPath| listing.find(path).is_some_and(|entry| entry.file.is_some());
+    if wanted
+        .iter()
+        .all(|(path, content)| content.is_none() || is_present(path))
+    {
+        return wanted;
+    }
+
+    let taken: HashSet<Vec<u16>> = wanted.keys().map(WPath::fold).collect();
+    let mut files = HashMap::new();
+    let mut dirs: HashMap<Vec<u16>, PresentDir> = HashMap::new();
+    for entry in listing.entries.iter().filter(|entry| entry.file.is_some()) {
+        let path = &entry.path;
+        let folded = path.fold();
+        let is_taken = taken.contains(&folded);
+        files.insert(folded, path);
+        let stays = !is_taken || wanted.get(path).is_some_and(Option::is_some);
+        let is_untouched = stays && (is_taken || !selection.contains(path));
+        let mut dir = path.parent();
+        while let Some(inside) = dir.filter(|dir| !dir.is_root()) {
+            dir = inside.parent();
+            let present = dirs.entry(inside.fold()).or_insert_with(|| PresentDir {
+                path: inside,
+                has_untouched: false,
+                has_staying: false,
+                has_leaving: false,
+            });
+            present.has_untouched |= is_untouched;
+            present.has_staying |= stays;
+            present.has_leaving |= !stays;
+        }
+    }
+
+    let mut fitted = wanted.clone();
+    for (path, content) in wanted.iter().filter(|(_, content)| content.is_some()) {
+        let mut place = WPath::root();
+        for name in path.parent().unwrap_or_default().components() {
+            let inside = place.join(name).unwrap_or_default();
+            let present = dirs.get(&inside.fold()).filter(|dir| dir.keeps_its_name());
+            let name = present.map_or(name, |dir| dir.path.name());
+            place = place.join(name).unwrap_or_default();
+        }
+
+        let place = place.join(path.name()).unwrap_or_default();
+        if place != *path && !wanted.get(&place).is_some_and(Option::is_some) {
+            fitted.remove(path);
+            fitted.insert(place.clone(), *content);
+        }
+
+        let present = files.get(&path.fold()).copied();
+        if let Some(present) = present.filter(|present| **present != place) {
+            fitted.entry(present.clone()).or_insert(None);
+        }
+    }
+
+    fitted
+}
+
+struct PresentDir {
+    path: WPath,
+    has_untouched: bool,
+    has_staying: bool,
+    has_leaving: bool,
+}
+
+impl PresentDir {
+    fn keeps_its_name(&self) -> bool {
+        self.has_untouched || self.has_staying && !self.has_leaving
+    }
+}
+
+fn keep_attributes_of_renamed(steps: &mut [Step]) {
+    let leaving: HashMap<Vec<u16>, u32> = steps
+        .iter()
+        .filter(|step| step.after.is_none())
+        .filter_map(|step| Some((step.path.fold(), step.before?.attributes)))
+        .collect();
+    for step in steps.iter_mut().filter(|step| step.before.is_none()) {
+        if let (Some(after), Some(attributes)) = (&mut step.after, leaving.get(&step.path.fold())) {
+            after.attributes = *attributes;
+        }
     }
 }
 
