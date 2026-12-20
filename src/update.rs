@@ -168,7 +168,7 @@ fn update_program(setup: &Setup, program: &Path) -> Result<Outcome> {
     Ok(Outcome::Updated {
         from: setup.current,
         to,
-        old_file: fs::remove_file(&old_file).is_err().then_some(old_file),
+        old_file: win::delete_path(&old_file).is_err().then_some(old_file),
     })
 }
 
@@ -319,7 +319,7 @@ impl Target {
             let name: Vec<u16> = entry.file_name().encode_wide().collect();
             let original = unmarked(&name, "old", "exe").or_else(|| unmarked(&name, "new", "tmp"));
             if original.is_some_and(|original| same_name(original, &self.name)) {
-                let _ = fs::remove_file(entry.path());
+                let _ = win::delete_path(&entry.path());
             }
         }
     }
@@ -330,13 +330,13 @@ impl Target {
             if fs::hard_link(&self.path, &old_link).is_ok() {
                 reached("linked");
                 let renamed = while_held(&[ERROR_SHARING_VIOLATION], || {
-                    fs::rename(new_file, &self.path)
+                    win::rename_path(new_file, &self.path, true)
                 });
                 if renamed.is_ok() {
                     return Ok(old_link);
                 }
 
-                let _ = fs::remove_file(old_link);
+                let _ = win::delete_path(&old_link);
             }
         }
 
@@ -1776,37 +1776,58 @@ mod tests {
         (folder, program, contents)
     }
 
+    fn watched<T>(program: &Path, action: impl FnOnce() -> T) -> (T, u64) {
+        let done = AtomicBool::new(false);
+        let missing = AtomicU64::new(0);
+        let looks = AtomicU64::new(0);
+        let result = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let look = fs::symlink_metadata(program);
+                        missing.fetch_add(
+                            u64::from(
+                                look.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                            ),
+                            Ordering::Relaxed,
+                        );
+                        looks.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+
+            let result = action();
+            done.store(true, Ordering::Relaxed);
+            result
+        });
+        assert!(looks.into_inner() > 0);
+
+        (result, missing.into_inner())
+    }
+
+    #[test]
+    fn a_readonly_program_is_never_missing_while_it_is_replaced() {
+        let (folder, program) = Folder::with_program();
+        let target = Target::locate(&program).unwrap();
+        for round in 0..20 {
+            let new_file = folder.0.join("new");
+            fs::write(&new_file, b"x").unwrap();
+            win::set_attributes(&program, win::ATTRIBUTE_READONLY).unwrap();
+            let (replaced, missing) = watched(&program, || target.replace_with(&new_file, true));
+            fs::remove_file(replaced.unwrap()).unwrap();
+            assert_eq!(missing, 0, "round {round}");
+        }
+    }
+
     #[test]
     fn a_running_program_is_replaced_without_ever_missing() {
         let new = new_program("sm 0.2.0");
         let server = Server::offering("0.2.0", new.clone());
         let (folder, program, old) = folder_with_this_program();
-        let done = Arc::new(AtomicBool::new(false));
-        let looks = Arc::new(AtomicU64::new(0));
-        let watchers: Vec<_> = (0..4)
-            .map(|_| {
-                let (program, done, looks) = (program.clone(), done.clone(), looks.clone());
-                std::thread::spawn(move || {
-                    let mut missing = 0;
-                    while !done.load(Ordering::Relaxed) {
-                        let look = fs::symlink_metadata(&program);
-                        missing += u64::from(
-                            look.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-                        );
-                        looks.fetch_add(1, Ordering::Relaxed);
-                    }
-
-                    missing
-                })
-            })
-            .collect();
-        let result = result_of(start_child(&program, &server, "", true));
-        done.store(true, Ordering::Relaxed);
-        for watcher in watchers {
-            assert_eq!(watcher.join().unwrap(), 0);
-        }
-
-        assert!(looks.load(Ordering::Relaxed) > 0);
+        let (result, missing) = watched(&program, || {
+            result_of(start_child(&program, &server, "", true))
+        });
+        assert_eq!(missing, 0);
         assert!(result.contains("Updated"), "{result}");
         assert!(result.contains("old_file: Some"), "{result}");
         assert_eq!(fs::read(&program).unwrap(), new);
