@@ -5,7 +5,7 @@ use super::check::CheckReport;
 use super::failpoint;
 use super::files::flush_data_dir;
 use super::head::{Head, write_head};
-use super::layout::{Layout, acquire_lock, at, read_format, show, write_at};
+use super::layout::{Layout, acquire_lock, at, read_format, retry, show, write_at};
 use super::message;
 use super::record::{Position, read_fully};
 use super::writer::{begin_new, finish_new, prepare_for_writing};
@@ -137,12 +137,14 @@ impl Mirror<'_> {
             .get(number)
             .map_err(|error| self.source.files.error(number, error))?;
         let path = self.target.layout.data_file(number);
-        let target = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(at(&path))?;
+        let target = retry(|| {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        })
+        .map_err(at(&path))?;
         let mut buffer = vec![0; COPY_SIZE.min((to - from) as usize)];
         let mut offset = from;
         while offset < to {
@@ -166,7 +168,8 @@ impl Mirror<'_> {
         failpoint::hit(failpoint::DATA_BEFORE_FLUSH);
         win::flush_file(&target).map_err(at(&path))?;
         if from == 0 {
-            flush_data_dir(&self.target.layout).map_err(at(&path))?;
+            let layout = &self.target.layout;
+            flush_data_dir(layout).map_err(at(&layout.data_dir()))?;
         }
 
         failpoint::hit(failpoint::DATA_AFTER_FLUSH);

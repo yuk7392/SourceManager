@@ -11,6 +11,7 @@ mod object;
 mod record;
 mod writer;
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +31,11 @@ pub use writer::Writer;
 use content::lock;
 use files::{Appender, DataFiles};
 use head::JournalFile;
-use index::{Index, load_segments};
+use index::{Entry, Index, load_segments};
 use layout::{Layout, is_lock_held, is_missing, read_format};
-use record::{HEADER_LENGTH, RecordHeader, read_fully};
+use record::{HEADER_LENGTH, RecordHeader, is_unreadable_media, read_fully};
 
-use crate::Result;
+use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalState {
@@ -56,10 +57,14 @@ pub struct Store {
     is_rebuilt: AtomicBool,
 }
 
+type Record = (RecordHeader, Vec<u8>);
+
 enum Attempt {
     Read(Kind, Vec<u8>),
     Damaged,
+    Unreadable(Error),
     Absent,
+    IndexWrong,
 }
 
 impl Store {
@@ -151,14 +156,18 @@ impl Store {
     }
 
     pub fn contains(&self, id: &Id) -> Result<bool> {
+        Ok(self.find_entry(id)?.is_some())
+    }
+
+    fn find_entry(&self, id: &Id) -> Result<Option<Entry>> {
         loop {
             let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
-            if let Ok(Some(_)) = self.index.find(id) {
-                return Ok(true);
+            if let Ok(Some(entry)) = self.index.find(id) {
+                return Ok(Some(entry));
             }
 
             if was_rebuilt {
-                return Ok(false);
+                return Ok(None);
             }
 
             self.rebuild_index()?;
@@ -211,41 +220,61 @@ impl Store {
             match self.try_read(id)? {
                 Attempt::Read(found, payload) if found == kind => return Ok(payload),
                 Attempt::Read(..) | Attempt::Damaged => return Err(message::damaged_record()),
-                Attempt::Absent if was_rebuilt => return Err(message::damaged_record()),
-                Attempt::Absent => self.rebuild_index()?,
+                Attempt::Unreadable(error) => return Err(error),
+                Attempt::Absent | Attempt::IndexWrong if was_rebuilt => {
+                    return Err(message::damaged_record());
+                }
+                Attempt::Absent | Attempt::IndexWrong => self.rebuild_index()?,
             }
         }
     }
 
     fn try_read(&self, id: &Id) -> Result<Attempt> {
-        let Ok(Some(entry)) = self.index.find(id) else {
-            return Ok(Attempt::Absent);
+        let entry = match self.index.find(id) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(Attempt::Absent),
+            Err(_) => return Ok(Attempt::IndexWrong),
         };
+        let record = match self.read_record(&entry, entry.length() as usize)? {
+            Ok(record) => record,
+            Err(error) => {
+                let is_damage = is_unreadable_media(&error);
+                let error = self.files.error(entry.position.file, error);
+                return if is_damage {
+                    Ok(Attempt::Unreadable(error))
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        let Some((header, bytes)) = record else {
+            return Ok(Attempt::IndexWrong);
+        };
+        Ok(match header.unpack(&bytes[HEADER_LENGTH..]) {
+            Some(payload) => Attempt::Read(header.kind, payload),
+            None => Attempt::Damaged,
+        })
+    }
+
+    fn read_record(&self, entry: &Entry, length: usize) -> Result<io::Result<Option<Record>>> {
         let position = entry.position;
         lock(&self.appender).write_out_before(position)?;
-        let file = match self.files.get(position.file) {
-            Ok(file) => file,
-            Err(error) if is_missing(&error) => return Ok(Attempt::Absent),
-            Err(error) => return Err(self.files.error(position.file, error)),
+        let mut bytes = vec![0; length];
+        let read = self
+            .files
+            .get(position.file)
+            .and_then(|file| read_fully(&*file, position.offset, &mut bytes));
+        let filled = match read {
+            Ok(filled) => filled,
+            Err(error) if is_missing(&error) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
         };
-
-        let mut bytes = vec![0; entry.length() as usize];
-        let filled = read_fully(&*file, position.offset, &mut bytes)
-            .map_err(|error| self.files.error(position.file, error))?;
-        let Some((header, stored)) = bytes[..filled].split_first_chunk::<HEADER_LENGTH>() else {
-            return Ok(Attempt::Absent);
-        };
-        match RecordHeader::recover(header) {
-            Some((header, _))
-                if header.id == *id && header.stored_length == entry.stored_length =>
-            {
-                Ok(match header.unpack(stored) {
-                    Some(payload) => Attempt::Read(header.kind, payload),
-                    None => Attempt::Damaged,
-                })
-            }
-            _ => Ok(Attempt::Absent),
-        }
+        bytes.truncate(filled);
+        let found = bytes.first_chunk().and_then(RecordHeader::recover);
+        Ok(Ok(found
+            .map(|(header, _)| header)
+            .filter(|header| header.id == entry.id && header.stored_length == entry.stored_length)
+            .map(|header| (header, bytes))))
     }
 
     fn rebuild_index(&self) -> Result<()> {
@@ -422,6 +451,11 @@ mod tests {
         }));
     }
 
+    fn entries_of_file(store: &Store, number: u32) -> Vec<Entry> {
+        let places = index::Places::new(&store.index);
+        places.between(number, 0, u64::MAX).to_vec()
+    }
+
     fn lost_ids(report: &CheckReport) -> Vec<Id> {
         let lost = report.damages.iter().filter(|damage| damage.is_lost);
         let mut ids: Vec<Id> = lost.filter_map(|damage| damage.id).collect();
@@ -468,7 +502,12 @@ mod tests {
                 let mut broken = pristine.clone();
                 broken[bit / 8] ^= 1 << (bit % 8);
                 fs::write(&path, broken).unwrap();
-                if let Ok(store) = Store::open(&own.root()) {
+                let opened = Store::open(&own.root());
+                if let Err(refused) = &opened {
+                    assert_eq!(*name, "format", "{refused}");
+                }
+
+                if let Ok(store) = opened {
                     let report = store.check(&mut |_, _| {}).unwrap();
                     assert!(!report.is_intact(), "{name} {bit}");
                     assert_ne!(*name, "format");
@@ -510,11 +549,13 @@ mod tests {
         let store = Store::open(&temp.root()).unwrap();
         let path = store.layout.data_file(3);
         let pristine = fs::read(&path).unwrap();
-        let entries = store.index.entries_between(3, 0, u64::MAX);
+        let entries = entries_of_file(&store, 3);
         let boundary = entries[2].position.offset as usize;
+        let half = entries[entries.len() / 2].position.offset as usize;
         drop(store);
 
-        for length in [pristine.len() - 1, boundary, boundary + 20, 32, 5, 0] {
+        let whole = pristine.len();
+        for length in [whole - 1, half, boundary, boundary + 20, 32, 5, 0] {
             fs::write(&path, &pristine[..length]).unwrap();
             let mut expected: Vec<Id> = entries
                 .iter()
@@ -560,6 +601,85 @@ mod tests {
     }
 
     #[test]
+    fn rebuilding_never_forgets_what_was_lost() {
+        let temp = TempDir::new("names");
+        create_with_texts(&temp.root(), 8192);
+        let store = Store::open(&temp.root()).unwrap();
+        let last = store.head().end.file;
+        let by_file: Vec<Vec<Entry>> = (0..=last)
+            .map(|number| entries_of_file(&store, number))
+            .collect();
+        drop(store);
+
+        for (missing, short) in [
+            (vec![3], None),
+            (vec![3, 4], None),
+            (vec![], Some(last)),
+            (vec![last], None),
+            (vec![0], Some(5)),
+            ((0..=last).collect(), None),
+        ] {
+            let own = TempDir::new("names-broken");
+            copy_tree(&temp.root(), &own.root());
+            let path_of = |number: u32| own.root().join(format!("data/{number:06}.dat"));
+            for number in &missing {
+                fs::remove_file(path_of(*number)).unwrap();
+            }
+
+            if let Some(number) = short {
+                fs::write(path_of(number), b"").unwrap();
+            }
+
+            let gone = missing.iter().copied().chain(short);
+            let mut expected: Vec<Id> = gone
+                .flat_map(|number| by_file[number as usize].iter().map(|entry| entry.id))
+                .collect();
+            expected.sort_unstable();
+            for _ in 0..3 {
+                let store = Store::open(&own.root()).unwrap();
+                assert!(!store.contains(&Id([7; 32])).unwrap());
+                assert!(store.is_rebuilt.load(Ordering::Acquire));
+                let report = store.check(&mut |_, _| {}).unwrap();
+                assert_eq!(lost_ids(&report), expected, "{missing:?} {short:?}");
+                drop(store);
+                drop(Writer::open(&own.root()));
+            }
+        }
+    }
+
+    #[test]
+    fn many_damages_are_named_once_each() {
+        let temp = TempDir::new("many-damages");
+        create_with_texts(&temp.root(), record::FILE_LIMIT);
+        let store = Store::open(&temp.root()).unwrap();
+        let entries = entries_of_file(&store, 0);
+        let path = store.layout.data_file(0);
+        drop(store);
+        let pristine = fs::read(&path).unwrap();
+        for first in [0, 1] {
+            let chosen = entries.iter().skip(first).step_by(2);
+            let mut bytes = pristine.clone();
+            for entry in chosen.clone() {
+                let start = entry.position.offset as usize;
+                bytes[start..start + 8].fill(0);
+            }
+
+            fs::write(&path, bytes).unwrap();
+            let mut expected: Vec<Id> = chosen.map(|entry| entry.id).collect();
+            expected.sort_unstable();
+            for _ in 0..3 {
+                let store = Store::open(&temp.root()).unwrap();
+                let report = store.check(&mut |_, _| {}).unwrap();
+                assert_eq!(lost_ids(&report), expected);
+                assert_eq!(report.damages.len(), expected.len());
+                assert!(!store.contains(&Id([7; 32])).unwrap());
+                drop(store);
+                Writer::open(&temp.root()).unwrap().finish();
+            }
+        }
+    }
+
+    #[test]
     fn a_shortened_file_in_a_mirror_is_noticed() {
         let temp = TempDir::new("short-mirror");
         create_with_texts(&temp.root(), 8192);
@@ -570,7 +690,7 @@ mod tests {
         mirror.publish().unwrap();
 
         let path = copy.join("data/000002.dat");
-        let entries = source.index.entries_between(2, 0, u64::MAX);
+        let entries = entries_of_file(&source, 2);
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(entries[1].position.offset).unwrap();
         drop(file);
@@ -602,9 +722,7 @@ mod tests {
         let temp = TempDir::new("liar");
         let stored = create_with_texts(&temp.root(), record::FILE_LIMIT);
         let store = Store::open(&temp.root()).unwrap();
-        let mut entries = store
-            .index
-            .entries_between(0, 0, u64::MAX)
+        let mut entries = entries_of_file(&store, 0)
             .into_iter()
             .filter(|entry| entry.id != stored[40].id)
             .collect::<Vec<_>>();

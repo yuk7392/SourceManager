@@ -4,8 +4,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::content::{lock, split};
 use super::files::{cut_after, flush_data_dir};
@@ -29,6 +29,7 @@ pub struct Writer {
     interrupted: Option<Journal>,
     unsettled: Option<Error>,
     known_intact: Mutex<HashSet<Id>>,
+    read_failure: OnceLock<Error>,
     tmp_prefix: u32,
     tmp_count: AtomicU64,
     _lock: File,
@@ -66,11 +67,6 @@ impl Writer {
             return Err(message::damaged_journal(&layout));
         }
 
-        if store.journal == JournalState::Clean {
-            let path = layout.journal();
-            remove_if_present(&path).map_err(at(&path))?;
-        }
-
         prepare_for_writing(&store)?;
         create_dir(&layout.tmp_dir())?;
         empty_dir(&layout.tmp_dir());
@@ -89,6 +85,7 @@ impl Writer {
             unsettled: None,
             store,
             known_intact: Mutex::default(),
+            read_failure: OnceLock::new(),
             tmp_prefix: u32::from_le_bytes(prefix),
             tmp_count: AtomicU64::new(0),
             _lock: lock,
@@ -140,7 +137,14 @@ impl Writer {
 
     fn put_payload(&self, kind: Kind, payload: &[u8]) -> Result<Id> {
         let id = Id::of(kind, payload);
-        if self.is_stored_intact(&id) {
+        if let Some(error) = self.read_failure.get() {
+            return Err(error.clone());
+        }
+
+        let is_intact = self
+            .is_stored_intact(&id)
+            .map_err(|error| self.read_failure.get_or_init(|| error).clone())?;
+        if is_intact {
             return Ok(id);
         }
 
@@ -161,17 +165,22 @@ impl Writer {
             .is_some_and(|entry| entry.position >= self.session_start)
     }
 
-    fn is_stored_intact(&self, id: &Id) -> bool {
+    fn is_stored_intact(&self, id: &Id) -> Result<bool> {
         if self.is_stored_in_this_session(id) || lock(&self.known_intact).contains(id) {
-            return true;
+            return Ok(true);
         }
 
-        let is_intact = matches!(self.store.try_read(id), Ok(Attempt::Read(..)));
-        if is_intact {
-            lock(&self.known_intact).insert(*id);
+        loop {
+            let was_rebuilt = self.store.is_rebuilt.load(Ordering::Acquire);
+            match self.store.try_read(id)? {
+                Attempt::Read(..) => {
+                    lock(&self.known_intact).insert(*id);
+                    return Ok(true);
+                }
+                Attempt::IndexWrong if !was_rebuilt => self.store.rebuild_index()?,
+                _ => return Ok(false),
+            }
         }
-
-        is_intact
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -305,10 +314,18 @@ impl Writer {
 }
 
 pub fn prepare_for_writing(store: &Store) -> Result<()> {
-    align_sheets(&store.layout, &store.project, store.head)?;
-    create_dir(&store.layout.index_dir())?;
-    store.index.delete_unused_files();
-    cut_after(&store.layout, appender_end(store))
+    let layout = &store.layout;
+    align_sheets(layout, &store.project, store.head)?;
+    if store.journal == JournalState::Clean {
+        let path = layout.journal();
+        remove_if_present(&path).map_err(at(&path))?;
+    }
+
+    create_dir(&layout.index_dir())?;
+    store
+        .index
+        .delete_unused_files(&store.files, store.head.end);
+    cut_after(layout, appender_end(store))
 }
 
 fn appender_end(store: &Store) -> Position {

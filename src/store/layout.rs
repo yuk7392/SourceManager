@@ -98,7 +98,7 @@ pub fn format_text(project: &ProjectId) -> String {
 
 pub fn read_format(layout: &Layout) -> Result<ProjectId> {
     let path = layout.format();
-    let bytes = match fs::read(&path) {
+    let bytes = match retry(|| fs::read(&path)) {
         Err(error) if is_missing(&error) && layout.heads().iter().any(|head| head.exists()) => {
             return Err(if layout.unfinished_format().exists() {
                 Error::stopped(format!(
@@ -153,9 +153,10 @@ pub fn is_missing(error: &io::Error) -> bool {
 }
 
 pub fn retry<T>(attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const HELD_BRIEFLY: [i32; 3] = [
+    const HELD_BRIEFLY: [i32; 4] = [
         win::ERROR_ACCESS_DENIED,
         win::ERROR_SHARING_VIOLATION,
+        win::ERROR_LOCK_VIOLATION,
         win::ERROR_DELETE_PENDING,
     ];
     win::retry_on(&HELD_BRIEFLY, Duration::from_millis(700), attempt)

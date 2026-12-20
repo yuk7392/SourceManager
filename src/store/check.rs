@@ -7,14 +7,14 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use super::content::{lock, thread_count};
 use super::head::damaged_sheets;
-use super::index::{Entry, Index};
-use super::layout::is_missing;
+use super::index::{Entry, Places};
+use super::layout::{is_missing, retry};
 use super::object::{Id, Kind};
 use super::record::{
     FILE_HEADER_LENGTH, Found, HEADER_LENGTH, Position, RecordHeader, SECTOR, Scanner, Window,
     previous_length_in,
 };
-use super::{JournalState, Store};
+use super::{Attempt, JournalState, Store};
 use crate::codec::crc32::crc32;
 use crate::{Result, win};
 
@@ -81,13 +81,11 @@ impl Extent {
         is_wrong.then(|| (actual.min(recorded), actual.abs_diff(recorded)))
     }
 
-    fn is_unknown_surplus(&self, offset: u64, index: &Index) -> bool {
+    fn is_unknown_surplus(&self, offset: u64, places: &Places) -> bool {
         !self.is_last
             && self.recorded.is_some_and(|recorded| offset >= recorded)
             && self.actual.is_some_and(|actual| offset < actual)
-            && index
-                .entries_between(self.number, offset, u64::MAX)
-                .is_empty()
+            && places.between(self.number, offset, u64::MAX).is_empty()
     }
 }
 
@@ -106,6 +104,7 @@ struct Batch {
 
 struct Scan<'a> {
     store: &'a Store,
+    places: &'a Places<'a>,
     sender: SyncSender<Vec<Job>>,
     batch: Batch,
     report: CheckReport,
@@ -120,8 +119,9 @@ impl Store {
             appender.write_out()?;
             appender.end()
         };
+        let places = Places::new(&self.index);
         let extents = (0..=end.file)
-            .map(|number| self.extent(number, end))
+            .map(|number| self.extent(number, end, &places))
             .collect::<Result<Vec<_>>>()?;
         let total = extents.iter().map(|extent| extent.length).sum();
 
@@ -145,6 +145,7 @@ impl Store {
 
             let mut scan = Scan {
                 store: self,
+                places: &places,
                 sender,
                 batch: Batch::default(),
                 report: CheckReport::default(),
@@ -173,7 +174,7 @@ impl Store {
         Ok(report)
     }
 
-    fn extent(&self, number: u32, end: Position) -> Result<Extent> {
+    fn extent(&self, number: u32, end: Position, places: &Places) -> Result<Extent> {
         let is_last = number == end.file;
         let actual = self.files.length(number)?;
         let recorded = if is_last {
@@ -185,9 +186,8 @@ impl Store {
         let length = match recorded {
             Some(recorded) if is_last => recorded,
             Some(recorded) => recorded.max(present),
-            None => self
-                .index
-                .entries_between(number, present, u64::MAX)
+            None => places
+                .between(number, present, u64::MAX)
                 .last()
                 .map_or(present, |entry| entry.position.offset + entry.length()),
         };
@@ -209,7 +209,8 @@ impl Store {
         for damage in damages.iter_mut().filter(|damage| damage.is_lost) {
             let Some(id) = damage.id else { continue };
             if let Ok(Some(entry)) = self.index.find(&id) {
-                damage.is_lost = broken.contains(&entry.position);
+                damage.is_lost = broken.contains(&entry.position)
+                    || !matches!(self.try_read(&id), Ok(Attempt::Read(..)));
             }
         }
     }
@@ -237,10 +238,12 @@ fn check_job(job: &Job) -> Option<Damage> {
 }
 
 fn open_unbuffered(path: &std::path::Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(win::FLAG_NO_BUFFERING)
-        .open(path)
+    retry(|| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(win::FLAG_NO_BUFFERING)
+            .open(path)
+    })
 }
 
 impl Scan<'_> {
@@ -311,7 +314,7 @@ impl Scan<'_> {
                 }
                 Found::Gap { offset, length, id } => {
                     self.report.bytes += length;
-                    if extent.is_unknown_surplus(offset, &self.store.index) {
+                    if extent.is_unknown_surplus(offset, self.places) {
                         continue;
                     }
 
@@ -361,7 +364,7 @@ impl Scan<'_> {
             Cause::FileMissing => u64::MAX,
             _ => offset + length,
         };
-        let entries = self.store.index.entries_between(file, offset, end);
+        let entries = self.places.between(file, offset, end);
         let explained: u64 = entries.iter().map(Entry::length).sum();
         let lost = entries.iter().map(|entry| Damage {
             position: entry.position,

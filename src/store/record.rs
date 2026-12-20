@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 
-use super::layout::ProjectId;
+use super::layout::{ProjectId, retry};
 use super::object::{Id, Kind};
 use crate::codec::crc32::crc32;
 use crate::codec::deflate::{compress, decompress};
@@ -220,7 +220,7 @@ pub trait ReadAt {
 
 impl ReadAt for File {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        self.seek_read(buffer, offset)
+        retry(|| self.seek_read(buffer, offset))
     }
 }
 
@@ -350,7 +350,9 @@ impl<R: ReadAt> Window<R> {
             let from = self.start + self.length as u64;
             let free = &mut self.buffer.as_mut_slice()[self.length..target];
             let count = match self.reader.read_at(from, free) {
-                Err(_) if self.unreadable.is_some() => self.read_sector_by_sector(target)?,
+                Err(error) if self.unreadable.is_some() && is_unreadable_media(&error) => {
+                    self.read_sector_by_sector(target)?
+                }
                 read => read?,
             };
             self.length += count;
@@ -369,8 +371,7 @@ impl<R: ReadAt> Window<R> {
             let from = self.start + at as u64;
             let sector = &mut self.buffer.as_mut_slice()[at..at + SECTOR];
             let count = match self.reader.read_at(from, sector) {
-                Ok(count) => count,
-                Err(_) => {
+                Err(error) if is_unreadable_media(&error) => {
                     sector.fill(0);
                     if let Some(unreadable) = &mut self.unreadable {
                         unreadable.push(from);
@@ -378,6 +379,7 @@ impl<R: ReadAt> Window<R> {
 
                     SECTOR
                 }
+                read => read?,
             };
             total += count;
             if count < SECTOR {
@@ -491,6 +493,22 @@ mod tests {
             let count = rest.len().min(buffer.len());
             buffer[..count].copy_from_slice(&rest[..count]);
             Ok(count)
+        }
+    }
+
+    struct Unplugged<'a> {
+        bytes: &'a [u8],
+        from: u64,
+        code: i32,
+    }
+
+    impl ReadAt for Unplugged<'_> {
+        fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            if offset + buffer.len() as u64 > self.from {
+                return Err(io::Error::from_raw_os_error(self.code));
+            }
+
+            self.bytes.read_at(offset, buffer)
         }
     }
 
@@ -644,6 +662,27 @@ mod tests {
                 id: Some(Id::of(Kind::Blob, &payloads[3]))
             }
         );
+    }
+
+    #[test]
+    fn a_drive_that_went_away_is_not_a_bad_sector() {
+        let bytes = record(&noise(50_000, 1));
+        for code in [
+            win::ERROR_DEVICE_NOT_CONNECTED,
+            win::ERROR_NOT_READY,
+            win::ERROR_NO_SUCH_DEVICE,
+        ] {
+            let source = Unplugged {
+                bytes: &bytes,
+                from: 24_576,
+                code,
+            };
+            let mut window = Window::tolerating_bad_sectors(source, 4096);
+            assert!(window.bytes(0, 4096).is_ok());
+            let error = window.bytes(0, bytes.len()).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert!(window.take_unreadable().is_empty());
+        }
     }
 
     #[test]

@@ -45,7 +45,8 @@ impl DataFiles {
         }
 
         drop(opened);
-        let file = Arc::new(File::open(self.layout.data_file(number))?);
+        let path = self.layout.data_file(number);
+        let file = Arc::new(retry(|| File::open(&path))?);
         let mut opened = self.opened.write().unwrap_or_else(PoisonError::into_inner);
         Ok(opened.entry(key).or_insert(file).clone())
     }

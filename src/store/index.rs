@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -275,6 +277,19 @@ impl Segment {
         Ok(None)
     }
 
+    fn readable_entries(&self) -> Vec<Entry> {
+        let mut entries = Vec::with_capacity(self.count);
+        let mut page = Page::new();
+        for number in 0..self.page_starts.len() {
+            if self.load(number, &mut page).is_ok() {
+                entries
+                    .extend((0..page.count).filter_map(|slot| Entry::from_bytes(page.entry(slot))));
+            }
+        }
+
+        entries
+    }
+
     fn entries(&self) -> Lookup<Vec<Entry>> {
         let mut entries = Vec::with_capacity(self.count);
         let mut page = Page::new();
@@ -288,24 +303,32 @@ impl Segment {
         Ok(entries)
     }
 
-    fn matches_data(&self, files: &DataFiles, published: Position) -> bool {
-        let mut bytes = [0; HEADER_LENGTH];
-        let read = files
-            .get(self.last.file)
-            .and_then(|file| read_fully(&*file, self.last.offset, &mut bytes));
-        match read {
-            Ok(HEADER_LENGTH) => {
-                RecordHeader::recover(&bytes).is_some_and(|(header, _)| header.id == self.last_id)
-            }
-            Ok(_) => self.ends_in_lost_data(files, published),
-            Err(error) => is_missing(&error) && self.ends_in_lost_data(files, published),
+    fn matches_data(&self, files: &DataFiles) -> bool {
+        match id_at(files, self.last) {
+            Ok(Some(id)) => id == self.last_id,
+            Ok(None) => self.nearest_readable_record_matches(files),
+            Err(error) => is_missing(&error) && self.nearest_readable_record_matches(files),
         }
     }
 
-    fn ends_in_lost_data(&self, files: &DataFiles, published: Position) -> bool {
-        let recorded = files.recorded_length(self.last.file);
-        self.last.file < published.file
-            && matches!(recorded, Ok(Some(length)) if length > self.last.offset)
+    fn nearest_readable_record_matches(&self, files: &DataFiles) -> bool {
+        let mut entries = self.readable_entries();
+        entries.sort_unstable_by_key(|entry| Reverse(entry.position));
+        let mut missing_file = None;
+        for entry in entries {
+            if missing_file == Some(entry.position.file) {
+                continue;
+            }
+
+            match id_at(files, entry.position) {
+                Ok(Some(id)) => return id == entry.id,
+                Ok(None) => {}
+                Err(error) if is_missing(&error) => missing_file = Some(entry.position.file),
+                Err(_) => return false,
+            }
+        }
+
+        true
     }
 
     fn create(
@@ -327,6 +350,14 @@ impl Segment {
             let _ = remove_if_present(path);
         }
     }
+}
+
+fn id_at(files: &DataFiles, position: Position) -> io::Result<Option<Id>> {
+    let mut bytes = [0; HEADER_LENGTH];
+    let file = files.get(position.file)?;
+    let filled = read_fully(&*file, position.offset, &mut bytes)?;
+    let header = RecordHeader::recover(&bytes).filter(|_| filled == HEADER_LENGTH);
+    Ok(header.map(|(header, _)| header.id))
 }
 
 fn is_checksum_right(page: &[u8]) -> bool {
@@ -454,7 +485,7 @@ impl Index {
                 .map(|(index, _)| index);
             let Some(index) = longest else { break };
             let segment = available.swap_remove(index);
-            if segment.matches_data(files, published) {
+            if segment.matches_data(files) {
                 chain.push(Arc::new(segment));
             }
         }
@@ -548,12 +579,6 @@ impl Index {
         self.write().recent.insert(entry.id, entry);
     }
 
-    pub fn entries_between(&self, file: u32, from: u64, to: u64) -> Vec<Entry> {
-        self.entries_where(|entry| {
-            entry.position.file == file && (from..to).contains(&entry.position.offset)
-        })
-    }
-
     fn entries_where(&self, is_wanted: impl Fn(&Entry) -> bool) -> Vec<Entry> {
         let contents = self.read();
         let mut entries: Vec<Entry> = contents
@@ -563,8 +588,8 @@ impl Index {
             .filter(&is_wanted)
             .collect();
         for segment in contents.segments.iter() {
-            let found = segment.entries().unwrap_or_default();
-            entries.extend(found.into_iter().filter(&is_wanted));
+            let found = segment.readable_entries().into_iter();
+            entries.extend(found.filter(&is_wanted));
         }
 
         entries.sort_by_key(|entry| entry.position);
@@ -575,23 +600,17 @@ impl Index {
     pub fn rebuild(&self, files: &DataFiles, published: Position, end: Position) -> Result<()> {
         let mut old_entries = Vec::new();
         let mut recent = HashMap::new();
-        let missing_from = scan_headers(files, Position::START, end, |entry| {
+        let losses = scan_headers(files, Position::START, end, |entry| {
             if entry.position < published {
                 old_entries.push(entry);
             } else {
                 recent.insert(entry.id, entry);
             }
         })?;
-        if !missing_from.is_empty() {
-            let is_missing = |entry: &Entry| {
-                missing_from.iter().any(|missing| {
-                    entry.position.file == missing.file
-                        && entry.position.offset + entry.length() > missing.offset
-                })
-            };
+        if !losses.ranges.is_empty() {
             let present: HashSet<Id> = old_entries.iter().map(|entry| entry.id).collect();
             let lost = self
-                .entries_where(is_missing)
+                .entries_where(|entry| losses.ranges.iter().any(|range| range.touches(entry)))
                 .into_iter()
                 .filter(|entry| !present.contains(&entry.id) && !recent.contains_key(&entry.id));
             old_entries.extend(lost);
@@ -601,16 +620,14 @@ impl Index {
 
         let mut segments = Vec::new();
         if old_entries.len() >= SMALLEST_SEGMENT {
-            segments.extend(
-                Segment::create(
-                    &self.layout,
-                    &self.project,
-                    Position::START,
-                    published,
-                    &old_entries,
-                )
-                .map(Arc::new),
-            );
+            let (start, project) = (Position::START, &self.project);
+            let created = if !losses.is_data_short {
+                Segment::create(&self.layout, project, start, published, &old_entries)
+            } else {
+                let image = Segment::image(project, start, published, &old_entries);
+                Segment::parse(Source::Memory(image), None, project)
+            };
+            segments.extend(created.map(Arc::new));
         }
 
         if segments.is_empty() {
@@ -621,8 +638,10 @@ impl Index {
 
         let segments = Arc::new(segments);
         let replaced = std::mem::replace(&mut *self.write(), Contents { segments, recent });
-        for segment in replaced.segments.iter() {
-            segment.delete_file();
+        if !losses.is_data_short {
+            for segment in replaced.segments.iter() {
+                segment.delete_file();
+            }
         }
 
         Ok(())
@@ -679,7 +698,7 @@ impl Index {
         }
     }
 
-    pub fn delete_unused_files(&self) {
+    pub fn delete_unused_files(&self, files: &DataFiles, published: Position) {
         let contents = self.read();
         let is_used = |path: &Path| {
             contents
@@ -687,11 +706,37 @@ impl Index {
                 .iter()
                 .any(|segment| segment.path.as_deref() == Some(path))
         };
-        for path in files_in_index_dir(&self.layout) {
-            if !is_used(&path) {
+        let mut unused = files_in_index_dir(&self.layout);
+        unused.retain(|path| !is_used(path));
+        if !unused.is_empty() && files.whole_lengths(published).is_ok() {
+            for path in unused {
                 let _ = remove_if_present(&path);
             }
         }
+    }
+}
+
+pub struct Places<'a> {
+    index: &'a Index,
+    sorted: OnceCell<Vec<Entry>>,
+}
+
+impl<'a> Places<'a> {
+    pub fn new(index: &'a Index) -> Self {
+        Self {
+            index,
+            sorted: OnceCell::new(),
+        }
+    }
+
+    pub fn between(&self, file: u32, from: u64, to: u64) -> &[Entry] {
+        let sorted = self
+            .sorted
+            .get_or_init(|| self.index.entries_where(|_| true));
+        let count_before = |offset: u64| {
+            sorted.partition_point(|entry| entry.position < Position { file, offset })
+        };
+        &sorted[count_before(from)..count_before(to)]
     }
 }
 
@@ -701,13 +746,32 @@ pub fn install_segment(layout: &Layout, project: &ProjectId, end: Position, entr
     write_segment_file(layout, end, &image).unwrap();
 }
 
-pub fn scan_headers(
+struct LostRange {
+    file: u32,
+    from: u64,
+    to: u64,
+}
+
+impl LostRange {
+    fn touches(&self, entry: &Entry) -> bool {
+        let start = entry.position.offset;
+        entry.position.file == self.file && start < self.to && start + entry.length() > self.from
+    }
+}
+
+#[derive(Default)]
+struct Losses {
+    ranges: Vec<LostRange>,
+    is_data_short: bool,
+}
+
+fn scan_headers(
     files: &DataFiles,
     start: Position,
     end: Position,
     mut visit: impl FnMut(Entry),
-) -> Result<Vec<Position>> {
-    let mut missing_from = Vec::new();
+) -> Result<Losses> {
+    let mut losses = Losses::default();
     for number in start.file..=end.file {
         if start >= end {
             break;
@@ -720,9 +784,11 @@ pub fn scan_headers(
             files.recorded_length(number)?
         };
         if length.is_none_or(|length| Some(length) < expected) {
-            missing_from.push(Position {
+            losses.is_data_short = true;
+            losses.ranges.push(LostRange {
                 file: number,
-                offset: length.unwrap_or(0),
+                from: length.unwrap_or(0),
+                to: u64::MAX,
             });
         }
 
@@ -744,17 +810,24 @@ pub fn scan_headers(
         let file = files.get(number).map_err(io_error)?;
         let mut scanner = Scanner::new(Window::new(&*file, SCAN_BLOCK), from, to);
         while let Some(found) = scanner.next().map_err(io_error)? {
-            if let Found::Record { offset, header, .. } = found {
-                let position = Position {
+            match found {
+                Found::Record { offset, header, .. } => {
+                    let position = Position {
+                        file: number,
+                        offset,
+                    };
+                    visit(Entry::of(&header, position));
+                }
+                Found::Gap { offset, length, .. } => losses.ranges.push(LostRange {
                     file: number,
-                    offset,
-                };
-                visit(Entry::of(&header, position));
+                    from: offset,
+                    to: offset + length,
+                }),
             }
         }
     }
 
-    Ok(missing_from)
+    Ok(losses)
 }
 
 #[cfg(test)]

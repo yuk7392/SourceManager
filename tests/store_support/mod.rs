@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -174,6 +175,22 @@ pub fn hold_for(path: &Path, time: Duration, work: impl FnOnce()) {
         });
         work();
     });
+}
+
+pub fn lock_range(file: &File, offset: u32, length: u32) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFile(
+            file: *mut c_void,
+            offset_low: u32,
+            offset_high: u32,
+            length_low: u32,
+            length_high: u32,
+        ) -> i32;
+    }
+
+    let is_locked = unsafe { LockFile(file.as_raw_handle(), offset, 0, length, 0) } != 0;
+    assert!(is_locked, "{}", std::io::Error::last_os_error());
 }
 
 pub fn break_index_pages(root: &Path) {
