@@ -1181,3 +1181,219 @@ fn objects_that_could_not_be_read_back_are_refused() {
     };
     assert!(writer.put(&rootless).is_err());
 }
+
+#[test]
+fn a_damaged_index_does_not_store_known_content_twice() {
+    let temp = TempDir::new("index-twice");
+    let files = small_files("a", 400);
+    create(&temp.root(), "init", &files);
+    break_index_pages(&temp.root());
+    let before = data_bytes(&temp.root());
+    let writer = Writer::open(&temp.root()).unwrap();
+    for (_, text) in &files {
+        writer.put_file(&mut text.as_slice()).unwrap();
+    }
+
+    writer.flush().unwrap();
+    assert_eq!(data_bytes(&temp.root()), before);
+}
+
+#[test]
+fn the_format_is_read_again_once_the_lock_is_held() {
+    let temp = TempDir::new("late-format");
+    create(&temp.root(), "init", &Vec::new());
+    let path = temp.root().join("format");
+    let text = fs::read_to_string(&path).unwrap();
+    for _ in 0..10 {
+        let writer = Writer::open(&temp.root()).unwrap();
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| Writer::open(&temp.root()).err());
+            std::thread::sleep(Duration::from_millis(8));
+            fs::write(&path, text.replace("format 1", "format 2")).unwrap();
+            drop(writer);
+            assert!(late.join().unwrap().is_some());
+        });
+        fs::write(&path, &text).unwrap();
+    }
+}
+
+fn mirrored(temp: &TempDir) -> std::path::PathBuf {
+    create(&temp.root(), "init", &small_files("a", 400));
+    let target = temp.join("backup/.sm");
+    let source = Store::open(&temp.root()).unwrap();
+    let mut mirror = source.mirror_to(&target).unwrap();
+    mirror.copy(&mut |_, _| {}).unwrap();
+    mirror.publish().unwrap();
+    append(&temp.root(), "here", &small_files("c", 50));
+    target
+}
+
+#[test]
+fn refused_mirrors_name_the_real_reason() {
+    let temp = TempDir::new("mirror-reasons");
+    let target = mirrored(&temp);
+    let source = Store::open(&temp.root()).unwrap();
+    let refusal = || source.mirror_to(&target).err().expect("refused");
+
+    let data = target.join("data/000000.dat");
+    let pristine = fs::read(&data).unwrap();
+    let mut broken = pristine.clone();
+    *broken.last_mut().unwrap() ^= 0x55;
+    fs::write(&data, &broken).unwrap();
+    let damaged = refusal();
+    assert_eq!(damaged.kind, ErrorKind::Damaged);
+    assert!(damaged.message.contains("사본이 손상"), "{damaged}");
+    fs::write(&data, &pristine[..pristine.len() - 1]).unwrap();
+    assert!(refusal().message.contains("사본이 손상"));
+    fs::write(&data, &pristine).unwrap();
+
+    let mut writer = Writer::open(&target).unwrap();
+    let cut = record(&writer, "cut", &Vec::new()).unwrap();
+    writer.write_journal(&cut).unwrap();
+    drop(writer);
+    let interrupted = refusal();
+    assert_eq!(interrupted.kind, ErrorKind::Stopped);
+    assert!(
+        interrupted.message.contains("끝나지 않은 명령"),
+        "{interrupted}"
+    );
+    let journal = target.join("journal");
+    let mut bytes = fs::read(&journal).unwrap();
+    bytes[40] ^= 1;
+    fs::write(&journal, bytes).unwrap();
+    assert!(refusal().message.contains("사본이 손상"));
+    fs::remove_file(&journal).unwrap();
+
+    append(&target, "elsewhere", &Vec::new());
+    let diverged = refusal();
+    assert_eq!(diverged.kind, ErrorKind::Stopped);
+    assert!(diverged.message.contains("원본에 없는 기록"), "{diverged}");
+}
+
+#[test]
+fn a_damaged_index_of_the_source_does_not_stop_a_mirror() {
+    let temp = TempDir::new("mirror-index");
+    let target = mirrored(&temp);
+    break_index_pages(&temp.root());
+    let source = Store::open(&temp.root()).unwrap();
+    let mut mirror = source.mirror_to(&target).unwrap();
+    mirror.copy(&mut |_, _| {}).unwrap();
+    mirror.publish().unwrap();
+    assert_eq!(history(&Store::open(&target).unwrap()), ["init", "here"]);
+}
+
+#[test]
+fn folders_made_by_others_are_left_alone() {
+    let temp = TempDir::new("foreign-folder");
+    let root = temp.root();
+    let notes = ["cache", "index/notes.txt", "tmp/draft.txt", "readme.txt"];
+    for name in notes {
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+        fs::write(root.join(name), b"mine").unwrap();
+        let refused = Writer::create(&root, |writer| record(writer, "x", &Vec::new()));
+        assert_eq!(refused.err().unwrap().kind, ErrorKind::Stopped, "{name}");
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"mine");
+        assert!(!root.join("lock").exists());
+        assert_eq!(win::attributes(&root).unwrap() & win::ATTRIBUTE_HIDDEN, 0);
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+    fs::create_dir_all(root.join("tmp")).unwrap();
+    fs::write(root.join("lock"), b"").unwrap();
+    create(&root, "init", &Vec::new());
+}
+
+#[test]
+fn files_held_for_a_moment_are_waited_for() {
+    let temp = TempDir::new("held");
+    let files = small_files("a", 5);
+    let op = create(&temp.root(), "init", &files);
+    let time = Duration::from_millis(150);
+    hold_for(&temp.root().join("format"), time, || {
+        Store::open(&temp.root()).unwrap();
+    });
+    hold_for(&temp.root().join("data/000000.dat"), time, || {
+        assert_holds(&Store::open(&temp.root()).unwrap(), &op, &files);
+    });
+}
+
+#[test]
+fn content_that_cannot_be_read_now_is_not_stored_again() {
+    let temp = TempDir::new("held-long");
+    let root = temp.root();
+    let files = small_files("a", 400);
+    create(&root, "init", &files);
+    let data = root.join("data/000000.dat");
+    let before = data_bytes(&root);
+    let put_all = |writer: &Writer| {
+        let started = Instant::now();
+        let stored = parallel_map(&files, |(_, text)| writer.put_file(&mut text.as_slice()));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let failed: Vec<_> = stored.into_iter().filter_map(Result::err).collect();
+        writer.flush().unwrap();
+        failed
+    };
+
+    let file = fs::File::open(&data).unwrap();
+    lock_range(&file, 0, before as u32);
+    let refused = Writer::open(&root).err().map(|error| error.kind);
+    assert!(refused.is_none_or(|kind| kind == ErrorKind::Io));
+    drop(file);
+
+    let writer = Writer::open(&root).unwrap();
+    let file = fs::File::open(&data).unwrap();
+    lock_range(&file, 0, before as u32);
+    let failed = put_all(&writer);
+    assert_eq!(failed.len(), files.len());
+    assert!(failed.iter().all(|error| error.kind == ErrorKind::Io));
+    drop(file);
+    drop(writer);
+    assert_eq!(data_bytes(&root), before);
+
+    let writer = Writer::open(&root).unwrap();
+    let file = fs::File::open(&data).unwrap();
+    lock_range(&file, 0, before as u32);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(file);
+        });
+        assert!(put_all(&writer).is_empty());
+    });
+    drop(writer);
+    assert_eq!(data_bytes(&root), before);
+}
+
+#[test]
+fn new_content_does_not_rebuild_a_healthy_index() {
+    let temp = TempDir::new("no-rebuild");
+    let root = temp.root();
+    create(&root, "init", &small_files("a", 400));
+    let before = index_files(&root);
+    let writer = Writer::open(&root).unwrap();
+    for (_, text) in small_files("new", 50) {
+        writer.put_file(&mut text.as_slice()).unwrap();
+    }
+
+    assert_eq!(index_files(&root), before);
+}
+
+#[test]
+fn a_locked_part_of_a_file_is_not_counted_as_damage() {
+    let temp = TempDir::new("locked-part");
+    let root = temp.root();
+    create(&root, "init", &varied_files());
+    let store = Store::open(&root).unwrap();
+    let file = fs::File::open(root.join("data/000000.dat")).unwrap();
+    lock_range(&file, 100_000, 4096);
+    let error = store.check(&mut |_, _| {}).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(file);
+        });
+        assert_intact(&store);
+    });
+}

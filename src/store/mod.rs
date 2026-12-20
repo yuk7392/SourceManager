@@ -687,16 +687,17 @@ mod tests {
         let copy = temp.0.join("copy");
         let mut mirror = source.mirror_to(&copy).unwrap();
         mirror.copy(&mut |_, _| {}).unwrap();
-        mirror.publish().unwrap();
 
         let path = copy.join("data/000002.dat");
         let entries = entries_of_file(&source, 2);
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(entries[1].position.offset).unwrap();
         drop(file);
-        let mirror = source.mirror_to(&copy).unwrap();
         let report = mirror.check(&mut |_, _| {}).unwrap();
         assert_eq!(lost_ids(&report).len(), entries.len() - 1);
+        mirror.publish().unwrap();
+        let refused = source.mirror_to(&copy).err().unwrap();
+        assert!(refused.message.contains("사본이 손상"), "{refused}");
     }
 
     #[test]

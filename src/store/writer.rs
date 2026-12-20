@@ -60,8 +60,9 @@ impl Writer {
 
     pub fn open(root: &Path) -> Result<Self> {
         let layout = Layout::new(root)?;
-        let project = read_format(&layout)?;
+        read_format(&layout)?;
         let lock = acquire_lock(&layout)?;
+        let project = read_format(&layout)?;
         let store = Store::load(layout.clone(), project, true)?;
         if store.journal == JournalState::Damaged {
             return Err(message::damaged_journal(&layout));

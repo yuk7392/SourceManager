@@ -9,8 +9,8 @@ use super::layout::{Layout, acquire_lock, at, read_format, retry, show, write_at
 use super::message;
 use super::record::{Position, read_fully};
 use super::writer::{begin_new, finish_new, prepare_for_writing};
-use super::{JournalState, Store};
-use crate::{Error, Result, win};
+use super::{JournalState, Op, Store};
+use crate::{Error, ErrorKind, Result, win};
 
 const COPY_SIZE: usize = 4 * 1024 * 1024;
 
@@ -48,28 +48,40 @@ impl Store {
     }
 
     fn reopen_mirror(&self, layout: Layout) -> Result<Mirror<'_>> {
-        let place = show(layout.root());
-        if read_format(&layout)? != self.project {
-            return Err(Error::stopped(format!(
-                "다른 프로젝트의 사본이 있어 덮어쓰지 않았습니다: {place}"
-            )));
+        let refuse = |why: &str| {
+            let place = show(layout.root());
+            Error::stopped(format!(
+                "{why} 덮어쓰지 않았습니다. 다른 폴더에 백업하세요: {place}"
+            ))
+        };
+        let in_copy = |error: Error| match error.kind {
+            ErrorKind::Damaged => message::damaged_copy(&layout),
+            _ => error,
+        };
+        let check_project = || {
+            if read_format(&layout).map_err(in_copy)? == self.project {
+                Ok(())
+            } else {
+                Err(refuse("다른 프로젝트의 사본이 있어"))
+            }
+        };
+        check_project()?;
+        let lock = acquire_lock(&layout)?;
+        check_project()?;
+        let target = Store::load(layout.clone(), self.project, true).map_err(in_copy)?;
+        match target.journal {
+            JournalState::Clean => {}
+            JournalState::Damaged => return Err(message::damaged_copy(&layout)),
+            _ => return Err(refuse("사본에 끝나지 않은 명령이 있어")),
         }
 
-        let lock = acquire_lock(&layout)?;
-        let target = Store::load(layout.clone(), self.project, true)?;
-        let is_prefix = target.head.end <= self.head.end
-            && target.contains(&target.head.op)?
-            && matches!(
-                (
-                    self.index.find(&target.head.op),
-                    target.index.find(&target.head.op)
-                ),
-                (Ok(Some(ours)), Ok(Some(theirs))) if ours == theirs
-            );
-        if target.journal != JournalState::Clean || !is_prefix {
-            return Err(Error::stopped(format!(
-                "사본에 원본에 없는 기록이 있어 덮어쓰지 않았습니다: {place}"
-            )));
+        let head = target.head;
+        target.files.whole_lengths(head.end).map_err(in_copy)?;
+        target.read::<Op>(&head.op).map_err(in_copy)?;
+        let is_prefix = head.end <= self.head.end
+            && self.find_entry(&head.op)? == target.find_entry(&head.op)?;
+        if !is_prefix {
+            return Err(refuse("사본에 원본에 없는 기록이 있어"));
         }
 
         prepare_for_writing(&target)?;

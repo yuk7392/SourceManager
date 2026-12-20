@@ -24,6 +24,13 @@ pub fn damaged_journal(layout: &Layout) -> Error {
     ))
 }
 
+pub fn damaged_copy(copy: &Layout) -> Error {
+    Error::damaged(format!(
+        "사본이 손상되어 이어서 백업할 수 없습니다. 다른 폴더에 새로 백업하세요: {}",
+        show(copy.root())
+    ))
+}
+
 pub fn unsettled(error: &io::Error) -> Error {
     Error::new(
         ErrorKind::Unsettled,
