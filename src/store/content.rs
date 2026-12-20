@@ -18,9 +18,13 @@ const INLINE_CHUNKS: usize = 3;
 pub type Put<'a> = &'a (dyn Fn(Kind, &[u8]) -> Result<Id> + Sync);
 
 pub fn thread_count() -> usize {
+    thread_count_within(MOST_THREADS)
+}
+
+pub fn thread_count_within(most: usize) -> usize {
     std::thread::available_parallelism()
         .map_or(4, usize::from)
-        .clamp(2, MOST_THREADS)
+        .clamp(2, most)
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

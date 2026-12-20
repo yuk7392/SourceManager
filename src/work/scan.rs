@@ -3,19 +3,20 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::Scope;
 use std::time::Duration;
 
 use super::background::Background;
 use super::folder::{Folder, KEPT_ATTRIBUTES, is_reserved_name};
 use super::listing::Stat;
 use super::read::{HELD_BY_OTHERS, Unreadable, is_gone, is_held_by_others};
-use crate::store::thread_count;
+use crate::store::thread_count_within;
 use crate::text::ignore::{IgnoreSet, Verdict};
 use crate::win::{self, DirBuffer, DirEntry};
 use crate::wpath::{self, WPath};
 use crate::{Error, Result};
 
-const MOST_THREADS: usize = 12;
+const MOST_THREADS: usize = 24;
 const PATIENCE: Duration = Duration::from_millis(300);
 
 pub const IGNORE_FILES: [&[u8]; 2] = [b".gitignore", b".smignore"];
@@ -119,6 +120,8 @@ struct Job {
 struct Queue {
     jobs: Vec<Job>,
     running: usize,
+    spare_threads: usize,
+    parts: Vec<Found>,
     failure: Option<Error>,
 }
 
@@ -186,40 +189,33 @@ fn walk(jobs: Vec<Job>, is_unwanted: &AtomicBool) -> Result<Vec<Found>> {
         queue: Mutex::new(Queue {
             jobs,
             running: 0,
+            spare_threads: thread_count_within(MOST_THREADS) - 1,
+            parts: Vec::new(),
             failure: None,
         }),
         changed: Condvar::new(),
     };
-    let threads = thread_count().min(MOST_THREADS);
-    let parts = std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..threads).map(|_| scope.spawn(|| walk.work())).collect();
-        let mut parts = vec![walk.work()];
-        for worker in workers {
-            match worker.join() {
-                Ok(part) => parts.push(part),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-
-        parts
-    });
-
+    std::thread::scope(|scope| walk.work(scope));
     let queue = walk
         .queue
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     match queue.failure {
         Some(error) => Err(error),
-        None => Ok(parts),
+        None => Ok(queue.parts),
     }
 }
 
 impl Walk<'_> {
-    fn work(&self) -> Found {
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
         let mut found = Found::default();
         let mut buffer = DirBuffer::new();
         let mut inner = Vec::new();
         while let Some(job) = self.next_job() {
+            if self.needs_another_thread() {
+                scope.spawn(|| self.work(scope));
+            }
+
             let visited = self.visit(&job, &mut buffer, &mut found, &mut inner);
             self.finish_job(&mut inner, visited.err());
         }
@@ -227,7 +223,14 @@ impl Walk<'_> {
         found
             .files
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        found
+        self.lock().parts.push(found);
+    }
+
+    fn needs_another_thread(&self) -> bool {
+        let mut queue = self.lock();
+        let is_needed = !queue.jobs.is_empty() && queue.spare_threads > 0;
+        queue.spare_threads -= usize::from(is_needed);
+        is_needed
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
