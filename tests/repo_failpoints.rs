@@ -769,3 +769,29 @@ fn an_undo_across_a_renamed_folder_survives_being_killed() {
 
     assert!(deaths >= 8, "{deaths}");
 }
+
+#[test]
+fn the_interrupted_command_is_the_first_to_be_undone() {
+    for command in ["switch", "undo", "redo"] {
+        let place = Place::new(&format!("undo-list-{command}"));
+        set_up(&place, command);
+        let before = place.repo().undo_list(usize::MAX).unwrap();
+        assert!(before.iter().all(|entry| !entry.is_interrupted));
+        let end = run_child(&place, command, &[("SM_FAILPOINT", "apply-placed:2")]);
+        assert_eq!(end, End::Died);
+        let listed = place.repo().undo_list(usize::MAX).unwrap();
+        assert!(listed[0].is_interrupted, "{command}");
+        assert_eq!(listed[1..], before, "{command}");
+        assert!(place.repo().undo_list(0).unwrap().is_empty());
+        assert_eq!(place.repo().undo_list(1).unwrap(), listed[..1]);
+        let end = run_child(&place, "undo", &[("SM_FAILPOINT", "apply-placed")]);
+        assert_eq!(end, End::Died);
+        assert_eq!(place.repo().undo_list(1).unwrap(), listed[..1], "{command}");
+        let undone = place.repo().undo(false).unwrap();
+        assert!(undone.was_interrupted);
+        assert_eq!(undone.entry.id, listed[0].id, "{command}");
+        assert_eq!(undone.entry.command, listed[0].command, "{command}");
+        let after = place.repo().undo_list(usize::MAX).unwrap();
+        assert!(after.iter().all(|entry| !entry.is_interrupted));
+    }
+}

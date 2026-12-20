@@ -1206,3 +1206,28 @@ fn edits_that_leave_no_trace_are_seen_before_they_are_replaced() {
         place.assert_sound();
     }
 }
+
+#[test]
+fn a_refused_undo_tells_how_to_get_the_content_back() {
+    let place = Place::new("way-back");
+    place.write("a", "1");
+    place.commit("1");
+    place.write("a", "2");
+    place.repo().restore(&[wpath("a")], None).unwrap();
+    place.write("a", "mine");
+    let refused = place.repo().undo(false).unwrap_err().message;
+    assert!(refused.contains("`sm undo --force`"), "{refused}");
+    assert!(refused.contains("`sm redo`로 되찾을"), "{refused}");
+    place.repo().undo(true).unwrap();
+    assert_eq!(place.read("a"), "2");
+    place.repo().redo(false).unwrap();
+    assert_eq!(place.read("a"), "mine");
+    place.repo().undo(false).unwrap();
+    place.write("a", "mine too");
+    let refused = place.repo().redo(false).unwrap_err().message;
+    assert!(refused.contains("`sm redo --force`"), "{refused}");
+    assert!(refused.contains("`sm undo`로 되찾을"), "{refused}");
+    place.repo().redo(true).unwrap();
+    place.repo().undo(false).unwrap();
+    assert_eq!(place.read("a"), "mine too");
+}

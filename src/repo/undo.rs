@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::transaction::{Folders, Tops, Transaction};
 use super::{Reading, Repo, timestamp};
-use crate::store::{FileChange, FileValue, Id, Op, OpKind, Ref, Store, Timestamp, Writer};
+use crate::store::{
+    FileChange, FileValue, Id, JournalState, Op, OpKind, Ref, Store, Timestamp, Writer,
+};
 use crate::work::{FolderGoals, Step, WorkFile};
 use crate::wpath::WPath;
 use crate::{Error, Result};
@@ -15,6 +17,7 @@ pub struct UndoEntry {
     pub time: Timestamp,
     pub files: usize,
     pub is_redo: bool,
+    pub is_interrupted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +88,16 @@ impl Repo {
         let reading = self.read()?;
         let mut next = Tops::after(reading.op_id, &reading.op).undo;
         let mut entries = Vec::new();
+        if limit > 0
+            && let JournalState::Interrupted(journal) = reading.store.journal()
+            && let Ok((id, op, _)) = first_interrupted(&reading.store, journal.op)
+        {
+            entries.push(UndoEntry {
+                is_interrupted: true,
+                ..entry_of(&reading.store, id, &op)?
+            });
+        }
+
         while entries.len() < limit && !next.is_none() {
             let op: Op = reading.store.read(&next)?;
             if op.state_before.is_none() {
@@ -132,6 +145,7 @@ pub fn entry_of(store: &Store, id: Id, op: &Op) -> Result<UndoEntry> {
         time: op.time,
         files: op.file_changes().count(),
         is_redo: op.kind == OpKind::Redo,
+        is_interrupted: false,
     })
 }
 
@@ -364,9 +378,14 @@ fn reverse(
             OpKind::Redo if !was_interrupted => ("되살리면", "sm redo --force"),
             _ => ("취소하면", "sm undo --force"),
         };
+        let way_back = match reversal.kind {
+            OpKind::Redo => "sm undo",
+            _ => "sm redo",
+        };
         return Err(Error::stopped(format!(
             "그 명령이 바꾼 파일을 그 뒤에 또 고쳐서 멈췄습니다. {doing} 아래 파일의 지금 내용이 \
-             밀려납니다.{}\n그래도 진행하려면 `{command}`를 실행하세요.",
+             밀려납니다.{}\n그래도 진행하려면 `{command}`를 실행하세요. 밀려난 내용은 다른 명령으로 \
+             무언가를 바꾸기 전까지만 `{way_back}`로 되찾을 수 있습니다.",
             transaction.folder().list(edited)
         )));
     }
