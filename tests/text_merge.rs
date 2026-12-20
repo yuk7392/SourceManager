@@ -88,7 +88,7 @@ fn locate(merged: &str) -> HashMap<&str, Places> {
     places
 }
 
-pub fn check_traceable_merges(seed: u64, rounds: usize) -> (usize, usize) {
+fn check_traceable_merges(seed: u64, rounds: usize) -> (usize, usize) {
     let mut random = Random(seed);
     let mut clean = 0;
     let mut conflicted = 0;

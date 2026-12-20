@@ -1,10 +1,10 @@
 use sourcemanager::text::ignore::{IgnoreSet, Verdict};
 
-pub struct Case {
-    pub rules: &'static [u8],
-    pub path: &'static [u8],
-    pub is_dir: bool,
-    pub expected: Verdict,
+struct Case {
+    rules: &'static [u8],
+    path: &'static [u8],
+    is_dir: bool,
+    expected: Verdict,
 }
 
 const fn ignored(rules: &'static [u8], path: &'static [u8]) -> Case {
@@ -52,7 +52,7 @@ const fn untouched_folder(rules: &'static [u8], path: &'static [u8]) -> Case {
     }
 }
 
-pub const CASES: &[Case] = &[
+const CASES: &[Case] = &[
     untouched(b"", b"a"),
     untouched(b"\n\r\n   \n", b"a"),
     untouched(b"# note", b"# note"),
