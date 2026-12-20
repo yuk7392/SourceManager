@@ -442,6 +442,8 @@ fn a_drive_that_fails_leaves_a_whole_state() {
             };
             if text.contains("확인하지 못했습니다") {
                 unsettled += 1;
+                assert!(text.contains("1167") || text.contains("연결"), "{text}");
+                assert!(text.contains("`sm undo`"), "{text}");
                 assert_same_files(&place.picture().files, &after.files, &when);
                 if is_published {
                     after.state = place.state();

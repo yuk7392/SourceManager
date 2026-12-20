@@ -371,8 +371,7 @@ fn explain_unsettled(error: Error) -> Error {
 
     Error::new(
         error.kind,
-        "명령이 끝났는지 확인하지 못했습니다.\n\
-         `sm status`로 확인하고 필요하면 `sm undo`를 실행하세요.",
+        format!("{error}\n되돌리려면 `sm undo`를 실행하세요."),
     )
 }
 

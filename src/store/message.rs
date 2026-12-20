@@ -35,7 +35,7 @@ pub fn unsettled(error: &io::Error) -> Error {
     Error::new(
         ErrorKind::Unsettled,
         format!(
-            "명령이 저장되었는지 확인하지 못했습니다. 드라이브를 확인한 뒤 `sm status`로 지금 상태를 확인하세요. ({})",
+            "명령이 끝났는지 확인하지 못했습니다. ({})\n드라이브를 확인한 뒤 `sm status`로 지금 상태를 확인하세요.",
             describe_io(error)
         ),
     )
