@@ -284,7 +284,11 @@ impl Transaction {
 
 fn note_folder_names<'a>(op: &mut Op, names: impl Iterator<Item = &'a WPath>) {
     let mut known: HashSet<Vec<u16>> = op.folder_names().map(WPath::fold).collect();
-    let new = names.filter(|name| known.insert(name.fold()));
+    let files: HashSet<WPath> = op
+        .file_changes()
+        .map(|change| change.path.clone())
+        .collect();
+    let new = names.filter(|name| !files.contains(name) && known.insert(name.fold()));
     op.changes
         .extend(new.cloned().map(FileChange::of_folder_name));
     op.changes.sort_by(|left, right| left.path.cmp(&right.path));

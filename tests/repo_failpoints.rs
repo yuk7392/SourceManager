@@ -606,3 +606,27 @@ fn what_a_kill_leaves_is_closed_to_others_and_cleared() {
     assert_same(&place.picture(), &before, "undone");
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 }
+
+#[test]
+fn a_folder_made_after_a_kill_does_not_stop_the_undo() {
+    let place = Place::new("killed-then-folder");
+    place.write("sub/x", "x");
+    place.commit("1");
+    let before = place.picture();
+    place.repo().switch_to_new("b").unwrap();
+    fs::remove_dir_all(place.path("sub")).unwrap();
+    place.write("SUB", "a file");
+    place.commit("2");
+    place.repo().switch("main", false).unwrap();
+    let end = run_child(&place, "switch", &[("SM_FAILPOINT", "apply-replacing")]);
+    assert_eq!(end, End::Died);
+    assert!(!place.path("sub").exists());
+    fs::create_dir(place.path("SUB")).unwrap();
+    place.repo().undo(false).unwrap();
+    assert_same_files(&place.picture().files, &before.files, "undone");
+    place.repo().redo(false).unwrap();
+    assert_eq!(place.read("SUB"), "a file");
+    place.repo().undo(false).unwrap();
+    assert_same_files(&place.picture().files, &before.files, "undone again");
+    place.assert_sound();
+}
