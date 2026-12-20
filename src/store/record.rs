@@ -8,7 +8,7 @@ use crate::codec::crc32::crc32;
 use crate::codec::deflate::{compress, decompress};
 use crate::win;
 
-pub const HEADER_LENGTH: usize = 52;
+pub const HEADER_LENGTH: usize = 56;
 pub const FILE_HEADER_LENGTH: usize = 32;
 pub const FILE_LIMIT: u64 = 1 << 30;
 pub const SECTOR: usize = 4096;
@@ -61,6 +61,7 @@ pub struct RecordHeader {
     pub stored_length: u32,
     pub raw_length: u32,
     pub id: Id,
+    pub stored_checksum: u32,
 }
 
 impl RecordHeader {
@@ -72,6 +73,7 @@ impl RecordHeader {
         bytes[8..12].copy_from_slice(&self.stored_length.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.raw_length.to_le_bytes());
         bytes[16..48].copy_from_slice(&self.id.0);
+        bytes[48..52].copy_from_slice(&self.stored_checksum.to_le_bytes());
         let checksum = crc32(&bytes[..CHECKED_LENGTH]);
         bytes[CHECKED_LENGTH..].copy_from_slice(&checksum.to_le_bytes());
         bytes
@@ -96,6 +98,7 @@ impl RecordHeader {
             stored_length: u32_at(8),
             raw_length: u32_at(12),
             id: Id(bytes[16..48].try_into().unwrap()),
+            stored_checksum: u32_at(48),
         })
     }
 
@@ -175,6 +178,7 @@ impl<'a> Packed<'a> {
                 stored_length: stored.len() as u32,
                 raw_length,
                 id,
+                stored_checksum: crc32(stored),
             },
             compressed,
             payload,
@@ -514,6 +518,17 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn the_stored_checksum_covers_the_stored_bytes() {
+        for payload in [noise(300, 1), vec![7; 300], Vec::new()] {
+            let bytes = record(&payload);
+            let (header, stored) = bytes.split_first_chunk::<HEADER_LENGTH>().unwrap();
+            let header = RecordHeader::from_bytes(header).unwrap();
+            assert_eq!(header.stored_checksum, crc32(stored));
+            assert_eq!(header.stored_length as usize, stored.len());
+        }
+    }
+
     fn scan<R: ReadAt>(window: Window<R>, end: usize) -> Vec<Found> {
         let mut scanner = Scanner::new(window, 0, end as u64);
         let mut found = Vec::new();
@@ -541,11 +556,13 @@ mod tests {
             stored_length: 0x0102,
             raw_length: 0x0304,
             id: Id([7; 32]),
+            stored_checksum: 0x0506,
         };
         let bytes = header.to_bytes();
         assert_eq!(&bytes[..16], b"SMR1\x03\x01\0\0\x02\x01\0\0\x04\x03\0\0");
         assert_eq!(bytes[16..48], [7; 32]);
-        assert_eq!(bytes[48..], crc32(&bytes[..48]).to_le_bytes());
+        assert_eq!(bytes[48..52], [6, 5, 0, 0]);
+        assert_eq!(bytes[52..], crc32(&bytes[..52]).to_le_bytes());
         assert_eq!(RecordHeader::from_bytes(&bytes), Some(header));
 
         let file = file_header(3, 0x0506, &[9; 16]);

@@ -453,7 +453,8 @@ fn a_damaged_journal_stops_writing_and_is_kept() {
 
     let store = Store::open(&temp.root()).unwrap();
     assert_eq!(*store.journal(), JournalState::Damaged);
-    assert!(store.check(&mut |_, _| {}).unwrap().is_journal_damaged);
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert!(report.is_journal_damaged && report.has_losses());
     let refused = Writer::open(&temp.root()).err().unwrap();
     assert_eq!(refused.kind, ErrorKind::Damaged);
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -498,7 +499,7 @@ fn checking_names_the_object_behind_any_flipped_byte() {
     let mut offset = 32;
     while offset < pristine.len() {
         let stored = u32::from_le_bytes(pristine[offset + 8..offset + 12].try_into().unwrap());
-        let length = 52 + stored as usize;
+        let length = 56 + stored as usize;
         let id = Id(pristine[offset + 16..offset + 48].try_into().unwrap());
         records.push((offset, length, id));
         offset += length;
@@ -513,16 +514,10 @@ fn checking_names_the_object_behind_any_flipped_byte() {
         fs::write(&path, &broken).unwrap();
         let store = Store::open(&temp.root()).unwrap();
         let report = store.check(&mut |_, _| {}).unwrap();
-        let is_same_after_inflating = report.damages.is_empty();
-        if is_same_after_inflating {
-            let (offset, ..) = *records
-                .iter()
-                .rfind(|(offset, ..)| *offset <= position)
-                .unwrap();
-            assert!(position >= offset + 52 && pristine[offset + 5] == 1);
+        if !report.has_losses() {
+            assert!(report.has_only_traces(), "{position}");
             assert_holds(&store, &first, &texts);
             assert_holds(&store, &second, &noise_file);
-            continue;
         }
 
         assert_eq!(report.damages.len(), 1, "{position}: {report:?}");
@@ -539,14 +534,17 @@ fn checking_names_the_object_behind_any_flipped_byte() {
         assert_eq!(damage.id, Some(id), "{position}");
         assert_eq!(damage.position.offset, offset as u64);
         assert_eq!(damage.length, length as u64);
-        let is_header = position < offset + 52;
-        assert_eq!(damage.is_lost, !is_header);
+        let is_header = position < offset + 56;
         let expected = if is_header {
             Cause::RecordHeader
-        } else {
+        } else if damage.is_lost {
             Cause::Content
+        } else {
+            assert_eq!(pristine[offset + 5], 1);
+            Cause::Checksum
         };
         assert_eq!(damage.cause, expected);
+        assert!(!(is_header && damage.is_lost));
     }
 }
 
@@ -606,6 +604,7 @@ fn storing_the_same_content_again_heals_it() {
     let report = store.check(&mut |_, _| {}).unwrap();
     assert_eq!(report.damages.len(), 1);
     assert!(!report.damages[0].is_lost);
+    assert!(report.has_only_traces() && !report.has_losses());
 }
 
 #[test]

@@ -425,6 +425,80 @@ mod tests {
     }
 
     #[test]
+    fn no_flipped_bit_goes_unnoticed() {
+        let temp = TempDir::new("bits");
+        let mut stored = Vec::new();
+        let contents = [b"repeat ".repeat(30), b"abc".to_vec(), vec![0; 400]];
+        let writer = Writer::create(&temp.root(), |writer| {
+            lock(&writer.appender).set_file_limit(200);
+            for bytes in &contents {
+                stored.push(writer.put_file(&mut bytes.as_slice())?);
+            }
+
+            put_op(writer, "init".into())
+        });
+        writer.unwrap().finish();
+        let store = Store::open(&temp.root()).unwrap();
+        assert!(store.head().end.file > 0);
+        let mut names: Vec<String> = (0..=store.head().end.file)
+            .map(|number| format!("data/{number:06}.dat"))
+            .collect();
+        names.extend(["head.a", "head.b", "format"].map(String::from));
+        let mut flips = Vec::new();
+        for name in &names {
+            let length = fs::read(temp.root().join(name)).unwrap().len();
+            flips.extend((0..length * 8).map(|bit| (name.as_str(), bit)));
+        }
+
+        let groups: Vec<_> = flips.chunks(flips.len().div_ceil(thread_count())).collect();
+        let traces: usize = parallel_map(&groups, |group| {
+            let (first_name, first_bit) = group[0];
+            let label = format!("bits-{}-{first_bit}", first_name.replace('/', "-"));
+            let own = TempDir::new(&label);
+            copy_tree(&temp.root(), &own.root());
+            let mut traces = 0;
+            for (name, bit) in *group {
+                let path = own.root().join(name);
+                let pristine = fs::read(&path).unwrap();
+                let mut broken = pristine.clone();
+                broken[bit / 8] ^= 1 << (bit % 8);
+                fs::write(&path, broken).unwrap();
+                if let Ok(store) = Store::open(&own.root()) {
+                    let report = store.check(&mut |_, _| {}).unwrap();
+                    assert!(!report.is_intact(), "{name} {bit}");
+                    assert_ne!(*name, "format");
+                    if !report.has_losses() {
+                        traces += 1;
+                        for (reference, bytes) in stored.iter().zip(&contents) {
+                            assert_eq!(store.read_file_to_vec(reference).unwrap(), *bytes);
+                        }
+                    }
+                }
+
+                fs::write(&path, pristine).unwrap();
+            }
+
+            traces
+        })
+        .into_iter()
+        .sum();
+        assert!(traces > 0 && traces < flips.len());
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for item in fs::read_dir(from).unwrap() {
+            let item = item.unwrap();
+            let target = to.join(item.file_name());
+            if item.file_type().unwrap().is_dir() {
+                copy_tree(&item.path(), &target);
+            } else {
+                fs::copy(item.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_shortened_file_in_the_middle_is_noticed_everywhere() {
         let temp = TempDir::new("short-middle");
         let stored = create_with_texts(&temp.root(), 8192);

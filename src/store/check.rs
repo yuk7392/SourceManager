@@ -15,6 +15,7 @@ use super::record::{
     previous_length_in,
 };
 use super::{JournalState, Store};
+use crate::codec::crc32::crc32;
 use crate::{Result, win};
 
 const BLOCK: usize = 4 * 1024 * 1024;
@@ -28,6 +29,7 @@ pub enum Cause {
     FileLength,
     RecordHeader,
     Content,
+    Checksum,
     Unreadable,
 }
 
@@ -53,6 +55,14 @@ pub struct CheckReport {
 impl CheckReport {
     pub fn is_intact(&self) -> bool {
         self.damages.is_empty() && self.damaged_heads.is_empty() && !self.is_journal_damaged
+    }
+
+    pub fn has_losses(&self) -> bool {
+        self.is_journal_damaged || self.damages.iter().any(|damage| damage.is_lost)
+    }
+
+    pub fn has_only_traces(&self) -> bool {
+        !self.is_intact() && !self.has_losses()
     }
 }
 
@@ -206,19 +216,23 @@ impl Store {
 }
 
 fn check_job(job: &Job) -> Option<Damage> {
-    let is_content_damaged = job.header.unpack(&job.stored).is_none();
+    let is_lost = job.header.unpack(&job.stored).is_none();
     let cause = if job.is_header_damaged {
         Cause::RecordHeader
-    } else {
+    } else if is_lost {
         Cause::Content
+    } else if crc32(&job.stored) != job.header.stored_checksum {
+        Cause::Checksum
+    } else {
+        return None;
     };
-    (is_content_damaged || job.is_header_damaged).then(|| Damage {
+    Some(Damage {
         position: job.position,
         length: job.header.length(),
         id: Some(job.header.id),
         kind: Some(job.header.kind),
         cause,
-        is_lost: is_content_damaged,
+        is_lost,
     })
 }
 

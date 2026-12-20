@@ -11,7 +11,7 @@ use crate::{Error, Result, win};
 pub type ProjectId = [u8; 16];
 
 const FORMAT_NAME: &str = "sourcemanager";
-const FORMAT_VERSION: &str = "1";
+const FORMAT_VERSION: u64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -128,8 +128,12 @@ fn parse_format(bytes: &[u8]) -> Option<Result<ProjectId>> {
     }
 
     let version = lines.next()?.strip_prefix("format ")?;
-    if version != FORMAT_VERSION {
-        version.parse::<u64>().ok()?;
+    if version != FORMAT_VERSION.to_string() {
+        let is_newer = version.parse::<u64>().ok()? > FORMAT_VERSION;
+        if !is_newer {
+            return None;
+        }
+
         return Some(Err(Error::stopped(
             "더 새로운 sm.exe로 만든 기록이라 열 수 없습니다. `sm update`로 새 버전을 받으세요.",
         )));
@@ -140,9 +144,8 @@ fn parse_format(bytes: &[u8]) -> Option<Result<ProjectId>> {
         return None;
     }
 
-    u128::from_str_radix(digits, 16)
-        .ok()
-        .map(|value| Ok(value.to_be_bytes()))
+    let project = u128::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    (bytes == format_text(&project).as_bytes()).then_some(Ok(project))
 }
 
 pub fn is_missing(error: &io::Error) -> bool {
@@ -249,8 +252,16 @@ mod tests {
 
         let newer = parse_format(b"sourcemanager\nformat 2\nsomething else\n");
         assert_eq!(newer.unwrap().unwrap_err().kind, ErrorKind::Stopped);
-        for broken in ["", "x\nformat 1\n", "sourcemanager\nformat x\n"] {
-            assert!(parse_format(broken.as_bytes()).is_none());
+        for broken in [
+            "",
+            "x\nformat 1\n",
+            "sourcemanager\nformat x\n",
+            "sourcemanager\nformat 0\n",
+            &text.replace('a', "A"),
+            &text.replace('\n', "\r\n"),
+            text.trim_end(),
+        ] {
+            assert!(parse_format(broken.as_bytes()).is_none(), "{broken}");
         }
 
         assert!(parse_format(b"sourcemanager\nformat 1\nproject 12\n").is_none());
