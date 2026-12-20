@@ -144,3 +144,82 @@ fn a_backup_changes_nothing_where_other_files_are() {
     fs::create_dir_all(prepared.join("project")).unwrap();
     assert!(backup(&place.repo(), &prepared).unwrap().is_new);
 }
+
+#[test]
+fn a_clone_of_a_merge_in_progress_starts_afresh() {
+    let place = Place::new("copies-merging");
+    place.write("a", "1\n2\n3\n");
+    place.commit("base");
+    place.repo().switch_to_new("topic").unwrap();
+    place.write("a", "1\ntopic\n3\n");
+    place.write("only topic", "t");
+    place.commit("topic");
+    place.repo().switch("main", false).unwrap();
+    place.write("a", "1\nmain\n3\n");
+    place.commit("main");
+    place.repo().merge("topic", None).unwrap();
+
+    let copy = backup(&place.repo(), &place.beside("usb")).unwrap().place;
+    let target = place.beside("cloned");
+    assert!(clone(&copy, &target).unwrap().was_merging);
+    let repo = Repo::open(&target).unwrap();
+    let files = snapshot(&target);
+    assert!(repo.undo_list(10).unwrap().is_empty());
+    for refused in [repo.undo(false), repo.undo(true), repo.redo(false)] {
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::Stopped);
+    }
+
+    assert_same_files(&snapshot(&target), &files, "nothing to undo");
+    let status = repo.status().unwrap();
+    assert!(status.merge.is_none() && status.changes.is_empty());
+    repo.merge("topic", None).unwrap();
+    assert!(target.join("only topic").exists());
+    repo.undo(false).unwrap();
+    assert_same_files(&snapshot(&target), &files, "undo of the new merge");
+    assert!(repo.verify(&mut |_, _| {}).unwrap().is_sound);
+}
+
+#[test]
+fn commands_from_before_the_copy_are_undone_as_in_the_original() {
+    let place = Place::new("copies-undo");
+    place.write("a", "1\n2\n3\n");
+    place.write("b", "1");
+    place.commit("base");
+    place.repo().switch_to_new("topic").unwrap();
+    place.write("a", "1\ntopic\n3\n");
+    place.write("only topic", "t");
+    place.commit("topic");
+    place.write("b", "shelved");
+    place.repo().switch("main", false).unwrap();
+    place.write("a", "1\nmain\n3\n");
+    place.commit("main");
+    place.repo().merge("topic", None).unwrap();
+    place
+        .repo()
+        .resolve(&[wpath("a")], sourcemanager::repo::Resolution::Ours)
+        .unwrap();
+    place.commit("merged");
+    place.write("b", "2");
+    place.repo().restore(&[wpath("b")], None).unwrap();
+
+    let copy = backup(&place.repo(), &place.beside("usb")).unwrap().place;
+    let target = place.beside("cloned");
+    assert!(!clone(&copy, &target).unwrap().was_merging);
+    let repo = Repo::open(&target).unwrap();
+    let mut undone = 0;
+    while !repo.undo_list(1).unwrap().is_empty() {
+        let outcomes = [&repo, &place.repo()].map(|repo| repo.undo(false).is_ok());
+        assert_eq!(outcomes[0], outcomes[1]);
+        if !outcomes[0] {
+            repo.undo(true).unwrap();
+            place.repo().undo(true).unwrap();
+        }
+
+        undone += 1;
+        let when = format!("undo {undone}");
+        assert_eq!(repo.read().unwrap().state, place.state(), "{when}");
+        assert_same_files(&snapshot(&target), &snapshot(&place.root), &when);
+    }
+
+    assert!(undone > 8, "{undone}");
+}

@@ -269,7 +269,7 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
         let transaction = repo.begin()?;
         let mut state = state.clone();
         state.merge = None;
-        transaction.commit(Plan {
+        transaction.commit_as_start(Plan {
             command: "clone".to_owned(),
             message: "진행 중이던 병합 그만두기".to_owned(),
             state,
