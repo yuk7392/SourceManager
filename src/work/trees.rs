@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::folder::is_reserved_name;
 use crate::store::{Id, Ref, Store, Tree, TreeEntry, Writer, parallel_map};
+use crate::text::wildcard;
 use crate::wpath::{self, WPath};
 use crate::{Error, Result};
 
@@ -131,21 +132,6 @@ fn join(dir: &WPath, name: &[u8]) -> Result<WPath> {
 }
 
 pub fn find_in_tree(store: &Store, tree: Id, path: &WPath) -> Result<Option<Ref>> {
-    descend(store, tree, path, |entry, name| entry == name)
-}
-
-pub fn find_ignoring_case(store: &Store, tree: Id, path: &WPath) -> Result<Option<Ref>> {
-    descend(store, tree, path, |entry, name| {
-        entry == name || wpath::fold(entry) == wpath::fold(name)
-    })
-}
-
-fn descend(
-    store: &Store,
-    tree: Id,
-    path: &WPath,
-    is_same: impl Fn(&[u8], &[u8]) -> bool,
-) -> Result<Option<Ref>> {
     let mut found = Ref::tree(tree);
     for name in path.components() {
         if !found.is_tree() {
@@ -153,13 +139,36 @@ fn descend(
         }
 
         let dir = read_tree(store, found.id)?;
-        let Some(entry) = dir.entries.iter().find(|entry| is_same(&entry.name, name)) else {
+        let Some(entry) = dir.entries.iter().find(|entry| entry.name == name) else {
             return Ok(None);
         };
         found = entry.target;
     }
 
     Ok(Some(found))
+}
+
+pub fn find_matching(store: &Store, tree: Id, typed: &WPath) -> Result<Vec<(WPath, Ref)>> {
+    let mut found = vec![(WPath::root(), Ref::tree(tree))];
+    for name in typed.components() {
+        let wanted = wpath::fold(name);
+        let mut inside = Vec::new();
+        for (dir, target) in found {
+            if !target.is_tree() {
+                continue;
+            }
+
+            for entry in read_tree(store, target.id)?.entries {
+                if entry.name == name || wildcard::matches(&wanted, &wpath::fold(&entry.name)) {
+                    inside.push((join(&dir, &entry.name)?, entry.target));
+                }
+            }
+        }
+
+        found = inside;
+    }
+
+    Ok(found)
 }
 
 type DirEdits = HashMap<WPath, BTreeMap<Vec<u8>, Option<Ref>>>;

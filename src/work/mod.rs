@@ -18,5 +18,5 @@ pub use read::{Opened, Unreadable, read_stable};
 pub use scan::{IGNORE_FILES, Scan, ScannedFile, TrackedNames, scan};
 pub use survey::Survey;
 pub use trees::{
-    TreeChange, diff_trees, find_ignoring_case, find_in_tree, list_files, read_tree, write_tree,
+    TreeChange, diff_trees, find_in_tree, find_matching, list_files, read_tree, write_tree,
 };

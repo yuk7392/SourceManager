@@ -7,7 +7,7 @@ use super::{Change, ChangeKind, LogEntry, Repo, head_commit, history, theirs_tre
 use crate::store::{Commit, Id, Ref, Store, compute_ref, parallel_map};
 use crate::text::decode::{Encoding, decode, detect};
 use crate::text::diff::{self, LineKind};
-use crate::work::{Folder, Survey, Unreadable, diff_trees, find_ignoring_case, list_paths};
+use crate::work::{Folder, Survey, Unreadable, diff_trees, find_matching, list_paths};
 use crate::wpath::WPath;
 use crate::{Error, Result};
 
@@ -97,9 +97,9 @@ impl Repo {
             let to = find(name)?;
             let pairs = stored_pairs(store, from, to, &selection)?;
             refuse_unknown_paths(&selection, |path| {
-                let sides = [from, to].map(|tree| find_ignoring_case(store, tree, path));
+                let sides = [from, to].map(|tree| find_matching(store, tree, path));
                 let [before, after] = sides;
-                Ok(before?.is_some() || after?.is_some())
+                Ok(!before?.is_empty() || !after?.is_empty())
             })?;
             return show_pairs(&folder, store, pairs, show);
         }

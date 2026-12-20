@@ -4,7 +4,7 @@ use super::names::find_commit;
 use super::{Repo, head_commit};
 use crate::Result;
 use crate::store::{Commit, Id, Ref, State, Store};
-use crate::work::find_ignoring_case;
+use crate::work::find_matching;
 use crate::wpath::WPath;
 
 #[derive(Debug, Clone, Default)]
@@ -58,20 +58,22 @@ impl Walk<'_> {
     }
 }
 
+type Targets = Vec<Vec<(Vec<u16>, Ref)>>;
+
 struct PathHistory<'a> {
     store: &'a Store,
     paths: &'a [WPath],
-    known: HashMap<Id, Vec<Option<Ref>>>,
+    known: HashMap<Id, Targets>,
 }
 
 impl PathHistory<'_> {
-    fn targets(&mut self, tree: Id) -> Result<&Vec<Option<Ref>>> {
+    fn targets(&mut self, tree: Id) -> Result<&Targets> {
         if !self.known.contains_key(&tree) {
-            let targets = self
-                .paths
-                .iter()
-                .map(|path| find_ignoring_case(self.store, tree, path))
-                .collect::<Result<_>>()?;
+            let find = |path| {
+                let found = find_matching(self.store, tree, path)?.into_iter();
+                Ok(found.map(|(path, target)| (path.fold(), target)).collect())
+            };
+            let targets = self.paths.iter().map(find).collect::<Result<_>>()?;
             self.known.insert(tree, targets);
         }
 
@@ -81,7 +83,7 @@ impl PathHistory<'_> {
     fn is_changed_by(&mut self, commit: &Commit) -> Result<bool> {
         let targets = self.targets(commit.tree)?.clone();
         if commit.parents.is_empty() {
-            return Ok(targets.iter().any(Option::is_some));
+            return Ok(targets.iter().any(|found| !found.is_empty()));
         }
 
         for parent in &commit.parents {
