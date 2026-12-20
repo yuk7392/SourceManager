@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::selection::Selection;
@@ -87,11 +88,21 @@ impl Repo {
         transaction.store_changed(&mut survey, |path| {
             selection.contains(path) || selection.roots().any(|root| root.is_inside(path))
         })?;
+        let is_saved = |entry: &&Entry| !entry.is_same_as_head() && selection.contains(&entry.path);
+        let mut new_dirs = HashSet::new();
+        for entry in survey.listing.entries.iter().filter(is_saved) {
+            let mut dir = entry.path.parent().filter(|_| entry.file.is_some());
+            while let Some(inside) = dir {
+                dir = inside.parent();
+                new_dirs.insert(inside);
+            }
+        }
+
         let saved: Vec<(WPath, Option<Ref>)> = survey
             .listing
             .entries
             .iter()
-            .filter(|entry| !entry.is_same_as_head() && selection.contains(&entry.path))
+            .filter(|entry| is_saved(entry) || new_dirs.contains(&entry.path))
             .map(|entry| (entry.path.clone(), entry.content()))
             .collect();
         if saved.is_empty() && merge.is_none() {

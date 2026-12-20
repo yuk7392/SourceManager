@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 use repo_support::*;
 use sourcemanager::Result;
 use sourcemanager::repo::{Plan, Repo, Resolution, steps_to};
-use sourcemanager::store::Id;
+use sourcemanager::store::{FileValue, Id, Writer};
+use sourcemanager::work::{Folder, Held, Step};
 use sourcemanager::wpath::WPath;
 
 const SHARE_READ: u32 = 1;
@@ -408,4 +409,48 @@ fn the_status_tells_when_another_command_is_running() {
         switching.join().unwrap();
     });
     assert!(!is_running());
+}
+
+#[test]
+fn a_locked_file_is_named_once() {
+    let place = two_branches("locked-once");
+    place.write("only main", "2");
+    place.write("dir/05", "main ?");
+    let _lock = open_sharing(&place, "dir/05", 0);
+    for refused in [
+        place.repo().switch("b", false).unwrap_err(),
+        place.try_commit("안 됨").unwrap_err(),
+    ] {
+        assert_eq!(refused.message.matches("dir/05").count(), 1, "{refused}");
+    }
+
+    assert_eq!(place.repo().status().unwrap().unreadable.len(), 1);
+}
+
+#[test]
+fn a_file_that_appears_in_the_way_is_named() {
+    for (appearing, wanted) in [("new", "new"), ("dir/new", "dir/new"), ("dir", "dir/new")] {
+        let place = Place::new("locked-in-the-way");
+        let folder = Folder::open(&place.root).unwrap();
+        let writer = Writer::open(&place.root.join(".sm")).unwrap();
+        let content = writer.put_file(&mut "theirs".as_bytes()).unwrap();
+        let step = Step {
+            path: wpath(wanted),
+            before: None,
+            after: Some(FileValue {
+                content,
+                attributes: 0,
+            }),
+        };
+        let new_tmp_path = || writer.new_tmp_path();
+        let mut held = Held::hold(&folder, vec![step]).unwrap();
+        held.prepare(&writer, &new_tmp_path).unwrap();
+        place.write(appearing, "mine");
+        let failure = held.apply(&writer, &new_tmp_path).unwrap_err();
+        let message = failure.error.message;
+        assert!(message.contains(&format!("\n  {appearing}")), "{message}");
+        assert!(!message.contains("183"), "{message}");
+        assert!(failure.is_restored);
+        assert_eq!(place.read(appearing), "mine");
+    }
 }

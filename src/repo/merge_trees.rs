@@ -7,7 +7,7 @@ use crate::text::decode::{Encoding, detect};
 use crate::text::merge::{Merged, merge_lines};
 use crate::work::{Folder, TreeChange, diff_trees, list_files, write_tree};
 use crate::wpath::WPath;
-use crate::{Error, Result};
+use crate::{Error, ErrorKind, Result};
 
 #[derive(Clone, Copy)]
 pub struct Labels<'a> {
@@ -214,15 +214,18 @@ pub fn base_tree(folder: &Folder, writer: &Writer, ours: Id, theirs: Id) -> Resu
             ours: "base 1",
             theirs: "base 2",
         };
-        let Ok(merged) = merge_trees(folder, writer, older, tree, tree_of(writer, other)?, labels)
-        else {
-            return Ok(first_tree);
+        let join = |other_tree| {
+            let merged = merge_trees(folder, writer, older, tree, other_tree, labels)?;
+            let changes: Vec<(WPath, Option<Ref>)> = merged
+                .into_iter()
+                .map(|file| (file.path, file.content))
+                .collect();
+            write_tree(writer, tree, &changes)
         };
-        let changes: Vec<(WPath, Option<Ref>)> = merged
-            .into_iter()
-            .map(|file| (file.path, file.content))
-            .collect();
-        tree = write_tree(writer, tree, &changes)?;
+        tree = match join(tree_of(writer, other)?) {
+            Err(error) if error.kind == ErrorKind::Stopped => return Ok(first_tree),
+            joined => joined?,
+        };
     }
 
     Ok(tree)

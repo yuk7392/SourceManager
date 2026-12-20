@@ -1045,3 +1045,60 @@ fn changes_kept_on_the_merged_branch_are_counted() {
     place.repo().merge("t", None).unwrap();
     assert_eq!(count("t"), 2);
 }
+
+#[test]
+fn a_file_replaced_by_a_folder_shows_as_deleted() {
+    let place = Place::new("repo-replaced");
+    place.write("a", "file");
+    place.write("k", "1");
+    place.commit("1");
+    place.delete("a");
+    place.write("a/b", "in folder");
+    place.write("a/c", "not yet");
+    let options = CommitOptions {
+        message: "일부만".into(),
+        paths: vec![wpath("a/b")],
+        ..CommitOptions::default()
+    };
+    let outcome = place.repo().commit(&options).unwrap();
+    assert_eq!(describe(&outcome.changes), ["-a", "+a/b"]);
+    assert_eq!(place.status(), ["+a/c"]);
+    place.repo().undo(false).unwrap();
+    assert_eq!(place.status(), ["-a", "+a/b", "+a/c"]);
+}
+
+#[test]
+fn a_merge_stops_at_a_damaged_ancestor() {
+    let place = Place::new("repo-damaged-base");
+    let text = |a: &str, b: &str| format!("{a}\n1\n2\n3\n4\n5\n6\n7\n{b}\n");
+    place.write("f", text("qwe", "zxc"));
+    place.commit("base");
+    place.repo().create_branch("other", None).unwrap();
+    place.write("f", text("A", "zxc"));
+    let on_main = place.commit("main 1");
+    place.repo().switch("other", false).unwrap();
+    place.write("f", text("qwe", "B"));
+    let on_other = place.commit("other 1");
+    place.repo().merge(&on_main.to_string(), None).unwrap();
+    place.repo().switch("main", false).unwrap();
+    place.repo().merge(&on_other.to_string(), None).unwrap();
+    place.write("f", text("AA", "B"));
+    place.commit("main 2");
+    place.repo().switch("other", false).unwrap();
+    place.write("f", text("A", "BB"));
+    place.commit("other 2");
+
+    let needle = text("qwe", "zxc");
+    let data = place.root.join(".sm/data/000000.dat");
+    let mut bytes = fs::read(&data).unwrap();
+    let position = bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_bytes())
+        .expect("short files are stored as they are");
+    bytes[position] ^= 1;
+    fs::write(&data, &bytes).unwrap();
+    let before = place.picture();
+    let refused = place.repo().merge("main", None).unwrap_err();
+    assert_eq!(refused.kind, sourcemanager::ErrorKind::Damaged, "{refused}");
+    assert_same(&place.picture(), &before, "refused");
+}

@@ -264,6 +264,20 @@ impl<'a> Held<'a> {
         move |error| Error::at_path(&full_path, &error)
     }
 
+    fn in_the_way<'p>(&'p self, path: &'p WPath) -> impl Fn(io::Error) -> Error + 'p {
+        move |error| {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return self.at(path)(error);
+            }
+
+            Error::stopped(format!(
+                "명령이 도는 사이에 같은 이름의 파일이나 폴더가 새로 생겨서 멈췄습니다.{}\n\
+                 다른 곳으로 옮긴 뒤 다시 실행하세요.",
+                self.folder.list([path])
+            ))
+        }
+    }
+
     fn for_each(
         &self,
         is_wanted: impl Fn(&Item) -> bool,
@@ -347,7 +361,7 @@ impl<'a> Held<'a> {
         win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
             win::rename_open_file(file, &path, false)
         })
-        .map_err(self.at(&item.step.path))?;
+        .map_err(self.in_the_way(&item.step.path))?;
         item.stage.store(PLACED, Ordering::Relaxed);
         Ok(())
     }
@@ -445,7 +459,7 @@ impl<'a> Held<'a> {
             match fs::create_dir(&path) {
                 Ok(()) => self.log.created.push(wanted.path.clone()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
-                Err(error) => return Err(self.at(&wanted.path)(error)),
+                Err(error) => return Err(self.in_the_way(&wanted.path)(error)),
             }
         }
 

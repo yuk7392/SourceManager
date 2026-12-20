@@ -136,8 +136,11 @@ impl Survey {
                     self.has_news |= file.content.is_some() && entry.content().is_none();
                     entry.file = Some(file);
                 }
-                Look::Closed(unreadable) => {
-                    self.unreadable.push(unreadable);
+                Look::Closed(closed) => {
+                    let mut known = self.unreadable.iter();
+                    if !known.any(|unreadable| unreadable.path == closed.path) {
+                        self.unreadable.push(closed);
+                    }
                 }
             }
         }
