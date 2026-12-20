@@ -255,6 +255,40 @@ fn second_file_of_the_same_folder_overrides_the_first() {
 }
 
 #[test]
+fn nothing_inside_an_ignored_folder_comes_back() {
+    let mut rules = IgnoreSet::new();
+    rules.push_file(
+        b"",
+        b"build/\n!build/keep.txt\n*.log\n!src/*.log\n/a/*\n!/a/b/\n",
+    );
+    rules.push_file(b"build", b"!*\n");
+
+    let cases: [(&[u8], bool, bool); 13] = [
+        (b"build", true, true),
+        (b"build", false, false),
+        (b"build/keep.txt", false, true),
+        (b"build/x/y/z", false, true),
+        (b"x/build/deep", true, true),
+        (b"a.log", false, true),
+        (b"src/a.log", false, false),
+        (b"a.log/inside", false, true),
+        (b"a", true, false),
+        (b"a/c", false, true),
+        (b"a/c/d", false, true),
+        (b"a/b/c", false, false),
+        (b"", true, false),
+    ];
+    for (path, is_dir, expected) in cases {
+        assert_eq!(
+            rules.is_ignored(path, is_dir),
+            expected,
+            "{}",
+            path.escape_ascii()
+        );
+    }
+}
+
+#[test]
 fn rule_files_written_as_utf16_are_read() {
     let text = "*.log\r\n!남김.log\r\n빌드/\r\n";
     let encoded = |bom: [u8; 2], bytes_of: fn(u16) -> [u8; 2]| -> Vec<u8> {

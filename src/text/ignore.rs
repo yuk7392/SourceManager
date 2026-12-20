@@ -88,6 +88,16 @@ impl IgnoreSet {
 
         verdict_of(strongest)
     }
+
+    pub fn is_ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        let is_parent_ignored = path
+            .iter()
+            .enumerate()
+            .filter(|&(_, &byte)| byte == b'/')
+            .any(|(slash, _)| self.check(&path[..slash], true) == Verdict::Ignored);
+
+        is_parent_ignored || self.check(path, is_dir) == Verdict::Ignored
+    }
 }
 
 fn verdict_of(strongest: Option<Ranked>) -> Verdict {
