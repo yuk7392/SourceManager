@@ -192,3 +192,26 @@ fn piped_output_has_no_color() {
         assert!(!said.out.contains('\r'), "{typed:?}");
     }
 }
+
+#[test]
+fn a_whole_folder_is_restored_in_one_go() {
+    for typed in [".", "src"] {
+        let project = Project::with_commit("cli-restore-case");
+        project.write("src/in/a.txt", "1\n");
+        project.ok(&["commit", "-m", "src"]);
+        project.delete("src/in/a.txt");
+        fs::remove_dir_all(project.path("src")).unwrap();
+        project.write("Src/In/new.txt", "never saved\n");
+        project.undoes_and_redoes(&["restore", typed]);
+        assert_eq!(project.status(), ["+src/in/new.txt"], "{typed}");
+        assert_eq!(project.read("src/in/new.txt"), "never saved\n");
+        project.ok(&["undo"]);
+        assert_eq!(project.status(), ["+Src/In/new.txt", "-src/in/a.txt"]);
+        project.ok(&["restore", "src/in/a.txt"]);
+        assert_eq!(
+            project.status(),
+            ["+Src/In/a.txt", "+Src/In/new.txt", "-src/in/a.txt"],
+            "a new file that was not named keeps the name of its folder"
+        );
+    }
+}

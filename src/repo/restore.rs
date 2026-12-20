@@ -109,12 +109,8 @@ fn fit_names(
             let present = dirs.entry(inside.fold()).or_insert_with(|| PresentDir {
                 path: inside,
                 has_untouched: false,
-                has_staying: false,
-                has_leaving: false,
             });
             present.has_untouched |= is_untouched;
-            present.has_staying |= stays;
-            present.has_leaving |= !stays;
         }
     }
 
@@ -123,7 +119,7 @@ fn fit_names(
         let mut place = WPath::root();
         for name in path.parent().unwrap_or_default().components() {
             let inside = place.join(name).unwrap_or_default();
-            let present = dirs.get(&inside.fold()).filter(|dir| dir.keeps_its_name());
+            let present = dirs.get(&inside.fold()).filter(|dir| dir.has_untouched);
             let name = present.map_or(name, |dir| dir.path.name());
             place = place.join(name).unwrap_or_default();
         }
@@ -146,14 +142,6 @@ fn fit_names(
 struct PresentDir {
     path: WPath,
     has_untouched: bool,
-    has_staying: bool,
-    has_leaving: bool,
-}
-
-impl PresentDir {
-    fn keeps_its_name(&self) -> bool {
-        self.has_untouched || self.has_staying && !self.has_leaving
-    }
 }
 
 fn keep_attributes_of_renamed(steps: &mut [Step]) {
