@@ -1,0 +1,627 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::dirs::{Place, Surroundings};
+use super::failpoint;
+use super::folder::{Folder, KEPT_ATTRIBUTES, now};
+use super::listing::WorkFile;
+use super::read::{
+    Digested, HELD_BY_OTHERS, describe, digest_file, is_gone, is_held_by_others, stat_of,
+};
+use crate::store::failpoint::{hit, is_due};
+use crate::store::{FileValue, Store, compute_ref, parallel_map};
+use crate::win;
+use crate::wpath::WPath;
+use crate::{Error, Result};
+
+const PATIENCE: Duration = Duration::from_millis(700);
+const WRITTEN_ALONE: u64 = 4 * 1024 * 1024;
+
+const UNTOUCHED: u8 = 0;
+const REMOVED: u8 = 1;
+const PLACED: u8 = 2;
+
+pub type NewTmpPath<'a> = &'a (dyn Fn() -> PathBuf + Sync);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub path: WPath,
+    pub before: Option<WorkFile>,
+    pub after: Option<FileValue>,
+}
+
+impl Step {
+    pub fn before_value(&self) -> Option<FileValue> {
+        let file = self.before?;
+        Some(FileValue {
+            content: file.content?,
+            attributes: file.attributes,
+        })
+    }
+
+    fn is_removal(&self) -> bool {
+        self.before.is_some() && self.after.is_none()
+    }
+
+    fn is_addition(&self) -> bool {
+        self.before.is_none() && self.after.is_some()
+    }
+}
+
+struct Item {
+    step: Step,
+    old: Mutex<Option<File>>,
+    new: Mutex<Option<File>>,
+    stage: AtomicU8,
+}
+
+struct WantedDir {
+    path: WPath,
+    differs_in_case: Option<WPath>,
+}
+
+#[derive(Default)]
+struct DirLog {
+    removed: Vec<WPath>,
+    renamed: Vec<(PathBuf, PathBuf)>,
+    created: Vec<WPath>,
+}
+
+pub struct Held<'a> {
+    folder: &'a Folder,
+    items: Vec<Item>,
+    wanted_dirs: Vec<WantedDir>,
+    empty_dirs_in_the_way: Vec<WPath>,
+    log: DirLog,
+}
+
+#[derive(Debug)]
+pub struct ApplyError {
+    pub error: Error,
+    pub is_restored: bool,
+}
+
+enum Hold {
+    Held(File),
+    Locked,
+    Changed,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn list_paths<'a>(paths: impl IntoIterator<Item = &'a WPath>) -> String {
+    paths
+        .into_iter()
+        .map(|path| format!("\n  {path}"))
+        .collect()
+}
+
+impl<'a> Held<'a> {
+    pub fn hold(folder: &'a Folder, steps: Vec<Step>) -> Result<Self> {
+        let mut held = Self {
+            folder,
+            items: Vec::new(),
+            wanted_dirs: Vec::new(),
+            empty_dirs_in_the_way: Vec::new(),
+            log: DirLog::default(),
+        };
+        held.survey_places(&steps)?;
+        let files = hold_files(folder, &steps)?;
+        held.items = steps
+            .into_iter()
+            .zip(files)
+            .map(|(step, file)| Item {
+                step,
+                old: Mutex::new(file),
+                new: Mutex::new(None),
+                stage: AtomicU8::new(UNTOUCHED),
+            })
+            .collect();
+        Ok(held)
+    }
+
+    fn survey_places(&mut self, steps: &[Step]) -> Result<()> {
+        let added: Vec<&WPath> = steps
+            .iter()
+            .filter(|step| step.is_addition())
+            .map(|step| &step.path)
+            .collect();
+        if added.is_empty() {
+            return Ok(());
+        }
+
+        let leaving: HashSet<Vec<u16>> = steps
+            .iter()
+            .filter(|step| step.is_removal())
+            .map(|step| step.path.fold())
+            .collect();
+        let is_leaving = |path: &WPath| leaving.contains(&path.fold());
+        let mut surroundings = Surroundings::around(self.folder, added.iter().copied())?;
+        let mut seen = HashSet::new();
+        let mut wanted = BTreeMap::new();
+        let mut blocked = BTreeSet::new();
+        for path in added {
+            let mut dir = path.parent();
+            while let Some(inside) = dir.filter(|dir| !dir.is_root()) {
+                if !seen.insert(inside.clone()) {
+                    break;
+                }
+
+                dir = inside.parent();
+                let differs_in_case = match surroundings.look(&inside)? {
+                    Place::Dir(actual) if actual == inside => continue,
+                    Place::Dir(actual) => Some(actual),
+                    Place::Free => None,
+                    Place::File(actual) | Place::Behind(actual) if is_leaving(&actual) => None,
+                    Place::File(actual) | Place::Behind(actual) | Place::Link(actual) => {
+                        blocked.insert(actual);
+                        continue;
+                    }
+                };
+                wanted.insert(inside, differs_in_case);
+            }
+
+            match surroundings.look(path)? {
+                Place::Free | Place::Behind(_) => {}
+                Place::File(actual) if actual != *path && is_leaving(&actual) => {}
+                Place::File(actual) | Place::Link(actual) => {
+                    blocked.insert(actual);
+                }
+                Place::Dir(actual) => {
+                    let inside = surroundings.files_inside(&actual)?;
+                    let staying = inside.into_iter().filter(|file| !is_leaving(file));
+                    let known = blocked.len();
+                    blocked.extend(staying);
+                    if blocked.len() == known {
+                        self.empty_dirs_in_the_way.push(actual);
+                    }
+                }
+            }
+        }
+
+        if !blocked.is_empty() {
+            return Err(Error::stopped(format!(
+                "저장하지 않는 파일이 있는 자리에 다른 파일을 놓아야 해서 멈췄습니다. 바뀐 것은 없습니다.{}\n\
+                 이 파일들을 다른 곳으로 옮긴 뒤 다시 실행하세요.",
+                list_paths(&blocked)
+            )));
+        }
+
+        self.wanted_dirs = wanted
+            .into_iter()
+            .map(|(path, differs_in_case)| WantedDir {
+                path,
+                differs_in_case,
+            })
+            .collect();
+        Ok(())
+    }
+
+    pub fn prepare(&self, source: &Store, new_tmp_path: NewTmpPath) -> Result<()> {
+        let wanted: Vec<(&Item, FileValue)> = self
+            .items
+            .iter()
+            .filter_map(|item| Some((item, item.step.after?)))
+            .collect();
+        self.write_new_files(&wanted, source, new_tmp_path)
+    }
+
+    fn write_new_files(
+        &self,
+        wanted: &[(&Item, FileValue)],
+        source: &Store,
+        new_tmp_path: NewTmpPath,
+    ) -> Result<()> {
+        let has_failed = AtomicBool::new(false);
+        let write = |&(item, value): &(&Item, FileValue)| {
+            if has_failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            hit(failpoint::PREPARE);
+            let path = self.folder.path(&item.step.path);
+            let written = write_new_file(source, &new_tmp_path(), &path, value);
+            has_failed.fetch_or(written.is_err(), Ordering::Relaxed);
+            *lock(&item.new) = Some(written?);
+            Ok(())
+        };
+        let (large, small): (Vec<_>, Vec<_>) = wanted
+            .iter()
+            .copied()
+            .partition(|(_, value)| value.content.size >= WRITTEN_ALONE);
+        parallel_map(&small, write)
+            .into_iter()
+            .collect::<Result<()>>()?;
+        large.iter().try_for_each(write)
+    }
+
+    pub fn apply(
+        &mut self,
+        source: &Store,
+        new_tmp_path: NewTmpPath,
+    ) -> std::result::Result<(), ApplyError> {
+        self.carry_out().map_err(|error| ApplyError {
+            error,
+            is_restored: self.restore(source, new_tmp_path).is_ok(),
+        })
+    }
+
+    fn at(&self, path: &WPath) -> impl Fn(io::Error) -> Error {
+        let full_path = self.folder.path(path);
+        move |error| Error::at_path(&full_path, &error)
+    }
+
+    fn for_each(
+        &self,
+        is_wanted: impl Fn(&Item) -> bool,
+        work: impl Fn(&Item) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let wanted: Vec<&Item> = self.items.iter().filter(|item| is_wanted(item)).collect();
+        let has_failed = AtomicBool::new(false);
+        parallel_map(&wanted, |item| {
+            if has_failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            let done = work(item);
+            has_failed.fetch_or(done.is_err(), Ordering::Relaxed);
+            done
+        })
+        .into_iter()
+        .collect()
+    }
+
+    fn carry_out(&mut self) -> Result<()> {
+        self.for_each(
+            |item| item.step.is_removal(),
+            |item| {
+                self.remove_old(item)?;
+                hit(failpoint::REMOVED);
+                Ok(())
+            },
+        )?;
+        self.remove_emptied_dirs();
+        self.remove_empty_dirs_in_the_way()?;
+        self.make_wanted_dirs()?;
+        self.for_each(
+            |item| item.step.after.is_some(),
+            |item| {
+                self.remove_old(item)?;
+                hit(failpoint::REPLACING);
+                self.place_new(item)?;
+                hit(failpoint::PLACED);
+                Ok(())
+            },
+        )?;
+        hit(failpoint::APPLIED);
+        Ok(())
+    }
+
+    fn remove_old(&self, item: &Item) -> Result<()> {
+        let mut old = lock(&item.old);
+        if let Some(file) = old.as_ref() {
+            win::delete_open_file(file).map_err(self.at(&item.step.path))?;
+            item.stage.store(REMOVED, Ordering::Relaxed);
+            *old = None;
+        }
+
+        Ok(())
+    }
+
+    fn place_new(&self, item: &Item) -> Result<()> {
+        let path = self.folder.path(&item.step.path);
+        let new = lock(&item.new);
+        let file = new
+            .as_ref()
+            .ok_or_else(|| Error::stopped(format!("놓을 파일이 없습니다: {}", item.step.path)))?;
+        if is_due(failpoint::PLACE_FAILS) {
+            return Err(Error::stopped("시험용 실패"));
+        }
+
+        win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
+            win::rename_open_file(file, &path, false)
+        })
+        .map_err(self.at(&item.step.path))?;
+        item.stage.store(PLACED, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn remove_emptied_dirs(&mut self) {
+        let mut needed = HashSet::new();
+        let mut by_depth: BTreeMap<usize, BTreeSet<WPath>> = BTreeMap::new();
+        for item in &self.items {
+            if item.step.after.is_some() {
+                let mut dir = item.step.path.parent();
+                while let Some(inside) = dir {
+                    dir = inside.parent();
+                    if !needed.insert(inside) {
+                        break;
+                    }
+                }
+            } else if let Some(dir) = item.step.path.parent() {
+                let depth = dir.components().count();
+                by_depth.entry(depth).or_default().insert(dir);
+            }
+        }
+
+        while let Some((depth, dirs)) = by_depth.pop_last() {
+            for dir in dirs.into_iter().filter(|dir| !dir.is_root()) {
+                if needed.contains(&dir) || fs::remove_dir(self.folder.path(&dir)).is_err() {
+                    continue;
+                }
+
+                if let Some(upper) = dir.parent() {
+                    by_depth.entry(depth - 1).or_default().insert(upper);
+                }
+
+                self.log.removed.push(dir);
+                hit(failpoint::DIR_REMOVED);
+            }
+        }
+    }
+
+    fn remove_empty_dirs_in_the_way(&mut self) -> Result<()> {
+        for top in std::mem::take(&mut self.empty_dirs_in_the_way) {
+            let mut found = vec![top];
+            let mut next = 0;
+            while next < found.len() {
+                let dir = found[next].clone();
+                next += 1;
+                let path = self.folder.path(&dir);
+                let entries = match win::list_dir(&path, &mut win::DirBuffer::new()) {
+                    Ok(entries) => entries,
+                    Err(error) if is_gone(&error) => continue,
+                    Err(error) => return Err(Error::at_path(&path, &error)),
+                };
+                found.extend(entries.iter().filter_map(|entry| dir.join(&entry.name)));
+            }
+
+            for dir in found.into_iter().rev() {
+                match fs::remove_dir(self.folder.path(&dir)) {
+                    Ok(()) => self.log.removed.push(dir),
+                    Err(error) if is_gone(&error) => {}
+                    Err(error) => return Err(self.at(&dir)(error)),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn make_wanted_dirs(&mut self) -> Result<()> {
+        for wanted in &self.wanted_dirs {
+            let path = self.folder.path(&wanted.path);
+            let parent = wanted.path.parent().unwrap_or_default();
+            let differing = wanted.differs_in_case.as_ref();
+            if let Some(present) = differing.and_then(|actual| parent.join(actual.name())) {
+                let present = self.folder.path(&present);
+                let renamed = win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
+                    win::rename_path(&present, &path, false)
+                });
+                match renamed {
+                    Ok(()) => {
+                        self.log.renamed.push((present, path));
+                        continue;
+                    }
+                    Err(error) if is_gone(&error) => {}
+                    Err(error) => return Err(self.at(&wanted.path)(error)),
+                }
+            }
+
+            match fs::create_dir(&path) {
+                Ok(()) => self.log.created.push(wanted.path.clone()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(error) => return Err(self.at(&wanted.path)(error)),
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn restore(&mut self, source: &Store, new_tmp_path: NewTmpPath) -> Result<()> {
+        self.for_each(
+            |item| item.stage.load(Ordering::Relaxed) == PLACED,
+            |item| {
+                let mut new = lock(&item.new);
+                if let Some(file) = new.as_ref() {
+                    win::delete_open_file(file).map_err(self.at(&item.step.path))?;
+                }
+
+                *new = None;
+                item.stage.store(REMOVED, Ordering::Relaxed);
+                hit(failpoint::RESTORING);
+                Ok(())
+            },
+        )?;
+        for dir in self.log.created.drain(..).rev() {
+            let _ = fs::remove_dir(self.folder.path(&dir));
+        }
+
+        while let Some((present, wanted)) = self.log.renamed.pop() {
+            win::rename_path(&wanted, &present, false)
+                .map_err(|error| Error::at_path(&wanted, &error))?;
+        }
+
+        self.log.removed.sort();
+        for dir in std::mem::take(&mut self.log.removed) {
+            match fs::create_dir(self.folder.path(&dir)) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(self.at(&dir)(error));
+                }
+                _ => {}
+            }
+        }
+
+        let lost: Vec<(&Item, FileValue)> = self
+            .items
+            .iter()
+            .filter(|item| item.stage.load(Ordering::Relaxed) == REMOVED)
+            .filter_map(|item| Some((item, item.step.before_value()?)))
+            .collect();
+        self.write_new_files(&lost, source, new_tmp_path)?;
+        parallel_map(&lost, |(item, _)| {
+            self.place_new(item)?;
+            hit(failpoint::RESTORING);
+            Ok(())
+        })
+        .into_iter()
+        .collect()
+    }
+
+    pub fn into_results(self) -> Vec<(WPath, Option<WorkFile>)> {
+        let seen_at = now();
+        parallel_map(&self.items, |item| {
+            let placed = item.step.after.and_then(|value| {
+                let new = lock(&item.new);
+                let info = win::file_info(new.as_ref()?).ok()?;
+                Some(describe(self.folder, &info, Some(value.content), seen_at))
+            });
+            (item.step.path.clone(), placed)
+        })
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        for item in &self.items {
+            if item.stage.load(Ordering::Relaxed) != PLACED
+                && let Some(file) = lock(&item.new).take()
+            {
+                let _ = win::delete_open_file(&file);
+            }
+        }
+    }
+}
+
+fn write_new_file(store: &Store, tmp: &Path, path: &Path, value: FileValue) -> Result<File> {
+    let at = |error| Error::at_path(path, &error);
+    let mut file = win::create_held(tmp).map_err(at)?;
+    let written = store
+        .read_file(&value.content, &mut |part| file.write_all(part).map_err(at))
+        .and_then(|()| {
+            let kept = value.attributes & KEPT_ATTRIBUTES;
+            if kept == 0 {
+                return Ok(());
+            }
+
+            win::set_open_file_attributes(&file, kept | win::ATTRIBUTE_ARCHIVE).map_err(at)
+        });
+    match written {
+        Ok(()) => Ok(file),
+        Err(error) => {
+            let _ = win::delete_open_file(&file);
+            Err(error)
+        }
+    }
+}
+
+fn hold_files(folder: &Folder, steps: &[Step]) -> Result<Vec<Option<File>>> {
+    let started = Instant::now();
+    let mut files: Vec<Option<File>> = steps.iter().map(|_| None).collect();
+    let mut waiting: Vec<usize> = (0..steps.len())
+        .filter(|&index| steps[index].before.is_some())
+        .collect();
+    let mut changed = Vec::new();
+    loop {
+        let holds = parallel_map(&waiting, |&index| hold_file(folder, &steps[index]));
+        let mut locked = Vec::new();
+        for (index, hold) in waiting.into_iter().zip(holds) {
+            match hold? {
+                Hold::Held(file) => files[index] = Some(file),
+                Hold::Locked => locked.push(index),
+                Hold::Changed => changed.push(&steps[index].path),
+            }
+        }
+
+        if !changed.is_empty() {
+            return Err(Error::stopped(format!(
+                "명령이 도는 사이에 바뀐 파일이 있어 멈췄습니다. 바꾼 것은 없습니다.{}\n다시 실행하세요.",
+                list_paths(changed)
+            )));
+        }
+
+        if locked.is_empty() {
+            return Ok(files);
+        }
+
+        if started.elapsed() >= PATIENCE {
+            let names = locked.iter().map(|&index| &steps[index].path);
+            return Err(Error::stopped(format!(
+                "다른 프로그램이 쓰고 있는 파일이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n\
+                 그 프로그램을 닫고 다시 실행하세요.",
+                list_paths(names)
+            )));
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+        waiting = locked;
+    }
+}
+
+fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
+    let path = folder.path(&step.path);
+    let Some((expected, content)) = step
+        .before
+        .and_then(|expected| Some((expected, expected.content?)))
+    else {
+        return Ok(Hold::Changed);
+    };
+    let opened = win::open_held(&path).and_then(|file| {
+        if !is_program(&file)? {
+            return Ok(file);
+        }
+
+        drop(file);
+        refuse_running_program(&path)?;
+        win::open_held(&path)
+    });
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if is_gone(&error) => return Ok(Hold::Changed),
+        Err(error) if is_held_by_others(&error) => return Ok(Hold::Locked),
+        Err(error) => return Err(Error::at_path(&path, &error)),
+    };
+    let at = |error| Error::at_path(&path, &error);
+    let info = win::file_info(&file).map_err(at)?;
+    if info.attributes & KEPT_ATTRIBUTES != expected.attributes {
+        return Ok(Hold::Changed);
+    }
+
+    if expected.is_settled && stat_of(&info) == expected.stat {
+        return Ok(Hold::Held(file));
+    }
+
+    let seen = digest_file(&file, info.size, &|reader| compute_ref(reader))?;
+    Ok(match seen {
+        Digested::Content(seen) if seen == content => Hold::Held(file),
+        Digested::Content(_) => Hold::Changed,
+        Digested::Failed(error) if is_held_by_others(&error) => Hold::Locked,
+        Digested::Failed(error) => return Err(at(error)),
+    })
+}
+
+fn is_program(mut file: &File) -> io::Result<bool> {
+    let mut start = Vec::new();
+    file.take(2).read_to_end(&mut start)?;
+    file.rewind()?;
+    Ok(start == b"MZ")
+}
+
+fn refuse_running_program(path: &Path) -> io::Result<()> {
+    let opened = OpenOptions::new()
+        .write(true)
+        .share_mode(win::SHARE_ALL)
+        .open(path);
+    match opened {
+        Err(error) if error.raw_os_error() == Some(win::ERROR_SHARING_VIOLATION) => Err(error),
+        _ => Ok(()),
+    }
+}

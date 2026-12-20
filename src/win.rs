@@ -18,6 +18,7 @@ pub const ATTRIBUTE_READONLY: u32 = 0x1;
 pub const ATTRIBUTE_HIDDEN: u32 = 0x2;
 pub const ATTRIBUTE_SYSTEM: u32 = 0x4;
 pub const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub const ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub const ATTRIBUTE_NORMAL: u32 = 0x80;
 pub const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
