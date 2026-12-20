@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::sha256::Sha256;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, describe_io};
 use crate::win::http::{self, Address, Request};
 use crate::win::{self, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
@@ -182,12 +182,16 @@ fn reached(_stage: &str) {}
 #[cfg(test)]
 use tests::reached;
 
-fn failed_io(what: &str, error: &io::Error) -> Error {
-    Error::new(ErrorKind::Io, format!("{what}: {error}"))
+fn with_old_program(kind: ErrorKind, reason: impl fmt::Display) -> Error {
+    Error::new(kind, format!("{reason}. 쓰던 프로그램은 그대로입니다."))
 }
 
 fn unchanged(reason: impl fmt::Display) -> Error {
-    Error::stopped(format!("{reason}. 쓰던 프로그램은 그대로입니다."))
+    with_old_program(ErrorKind::Stopped, reason)
+}
+
+fn failed_io(what: &str, error: &io::Error) -> Error {
+    with_old_program(ErrorKind::Io, format!("{what}: {}", describe_io(error)))
 }
 
 const HELD_FILE_PATIENCE: Duration = Duration::from_secs(2);
@@ -238,7 +242,7 @@ impl Target {
         .map_err(|error| failed_io("프로그램 파일을 찾을 수 없습니다", &error))?;
 
         let (Some(folder), Some(name)) = (program.parent(), program.file_name()) else {
-            return Err(Error::stopped("프로그램 파일의 위치를 알 수 없습니다."));
+            return Err(unchanged("프로그램 파일의 위치를 알 수 없습니다"));
         };
 
         let name: Vec<u16> = name.encode_wide().collect();
@@ -292,12 +296,15 @@ impl Target {
             }
             Some(ERROR_ACCESS_DENIED) => unchanged(format!(
                 "새 버전({newer})이 있지만 이 폴더에 쓸 권한이 없습니다: {}",
-                self.folder.display()
+                win::show_path(&self.folder)
             )),
-            _ => unchanged(format!(
-                "새 버전({newer})이 있지만 이 폴더에 쓸 수 없습니다: {} ({error})",
-                self.folder.display()
-            )),
+            _ => {
+                let folder = win::show_path(&self.folder);
+                failed_io(
+                    &format!("새 버전({newer})이 있지만 이 폴더에 쓸 수 없습니다 ({folder})"),
+                    error,
+                )
+            }
         }
     }
 
@@ -352,7 +359,7 @@ impl Target {
         while_held(&[ERROR_SHARING_VIOLATION], || {
             fs::rename(&self.path, &old_file)
         })
-        .map_err(|error| unchanged(format!("프로그램 파일을 바꾸지 못했습니다: {error}")))?;
+        .map_err(|error| failed_io("프로그램 파일을 바꾸지 못했습니다", &error))?;
         reached("moved away");
 
         let renamed = while_held(&[ERROR_SHARING_VIOLATION], || {
@@ -365,13 +372,12 @@ impl Target {
         match while_held(&[ERROR_SHARING_VIOLATION], || {
             fs::rename(&old_file, &self.path)
         }) {
-            Ok(()) => Err(unchanged(format!(
-                "프로그램 파일을 바꾸지 못했습니다: {error}"
-            ))),
+            Ok(()) => Err(failed_io("프로그램 파일을 바꾸지 못했습니다", &error)),
             Err(_) => Err(Error::stopped(format!(
-                "프로그램 파일을 바꾸지 못했고 원래 이름으로 되돌리지도 못했습니다: {error}. \
+                "프로그램 파일을 바꾸지 못했고 원래 이름으로 되돌리지도 못했습니다: {}. \
                  쓰던 프로그램은 이 파일입니다: {}",
-                old_file.display()
+                describe_io(&error),
+                win::show_path(&old_file)
             ))),
         }
     }
@@ -408,12 +414,20 @@ struct Release {
 }
 
 impl Release {
-    fn read(reply: &[u8]) -> Option<Self> {
-        let description = Json::parse(reply)?;
-        let tag = description.field("tag_name")?.text()?;
-        let version = Version::parse(tag.strip_prefix('v')?)?;
+    fn read(reply: &[u8]) -> Result<Self> {
+        let description = Json::parse(reply).ok_or_else(unreadable_reply)?;
+        let tag = description
+            .field("tag_name")
+            .and_then(Json::text)
+            .ok_or_else(unreadable_reply)?;
+        let version = tag
+            .strip_prefix('v')
+            .and_then(Version::parse)
+            .ok_or_else(|| {
+                unchanged(format!("최신 버전 정보를 읽지 못했습니다 (이름표: {tag})"))
+            })?;
 
-        Some(Self {
+        Ok(Self {
             version,
             description,
         })
@@ -443,12 +457,14 @@ impl Release {
             asset.field("browser_download_url").and_then(Json::text),
             asset.field("size").and_then(Json::number),
         ) else {
-            return Err(unchanged("GitHub의 답을 읽을 수 없습니다"));
+            return Err(unreadable_reply());
         };
 
         if size > size_limit {
             return Err(unchanged(format!(
-                "새 버전 {version}의 파일이 너무 커서 받지 않았습니다 ({size}바이트, 한도 {size_limit}바이트)"
+                "새 버전 {version}의 파일이 너무 커서 받지 않았습니다 ({}MB, 한도 {}MB)",
+                size.div_ceil(MIB),
+                size_limit.div_ceil(MIB)
             )));
         }
 
@@ -477,35 +493,39 @@ fn parse_digest(text: &str) -> Option<[u8; 32]> {
 }
 
 fn fetch_latest(setup: &Setup) -> Result<Option<Release>> {
-    const REFUSED: &str = "GitHub가 요청을 잠시 막았습니다. 한 시간쯤 뒤에 다시 실행하세요.";
     let response = Response::open(&setup.latest_release, setup.plain_http, &setup.reply)?;
     match response.status {
         200 => {}
         404 => return Ok(None),
-        403 | 429 => return Err(Error::new(ErrorKind::Io, REFUSED)),
-        status => return Err(unexpected_status(status)),
+        status => return Err(refused_by_server(status)),
     }
 
     let mut reply = Vec::new();
     while let Some(part) = response.next_part()? {
         reply.extend_from_slice(&part);
         if reply.len() as u64 > setup.reply.size {
-            return Err(Error::stopped("GitHub의 답이 너무 깁니다."));
+            return Err(unchanged("GitHub의 응답이 너무 깁니다"));
         }
     }
 
-    Release::read(&reply)
-        .map(Some)
-        .ok_or_else(|| Error::stopped("GitHub의 답을 읽을 수 없습니다."))
+    Release::read(&reply).map(Some)
 }
 
-fn unexpected_status(status: u32) -> Error {
+fn unreadable_reply() -> Error {
+    unchanged("GitHub의 응답을 읽을 수 없습니다")
+}
+
+fn refused_by_server(status: u32) -> Error {
     let reason = match status {
+        403 | 429 => {
+            "업데이트 요청이 거절되었습니다. 한 시간쯤 뒤에 다시 실행하세요. \
+             회사 인터넷이면 막혀 있을 수 있습니다"
+        }
         300..400 => "서버가 안전하지 않은 주소로 넘기려 해 멈췄습니다",
         _ => "서버가 요청을 받아들이지 않았습니다",
     };
 
-    Error::new(ErrorKind::Io, format!("{reason} (HTTP {status})."))
+    with_old_program(ErrorKind::Io, reason)
 }
 
 fn download(
@@ -514,12 +534,11 @@ fn download(
     path: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    let write_failure =
-        |error: io::Error| unchanged(format!("새 프로그램을 저장하지 못했습니다: {error}"));
+    let write_failure = |error: io::Error| failed_io("새 프로그램을 저장하지 못했습니다", &error);
     progress(0, asset.size);
     let response = Response::open(&asset.url, setup.plain_http, &setup.file)?;
     if response.status != 200 {
-        return Err(unexpected_status(response.status));
+        return Err(refused_by_server(response.status));
     }
 
     let mut file = OpenOptions::new()
@@ -531,10 +550,7 @@ fn download(
     while let Some(part) = response.next_part()? {
         received += part.len() as u64;
         if received > asset.size {
-            return Err(unchanged(format!(
-                "받은 파일이 GitHub가 알려 준 크기({}바이트)보다 큽니다",
-                asset.size
-            )));
+            return Err(unchanged("받은 파일이 GitHub가 알려 준 크기보다 큽니다"));
         }
 
         file.write_all(&part).map_err(write_failure)?;
@@ -543,18 +559,14 @@ fn download(
     }
 
     if received < asset.size {
-        return Err(unchanged(format!(
-            "받다가 끊겼습니다 ({}바이트 가운데 {received}바이트)",
-            asset.size
-        )));
+        return Err(unchanged("새 버전을 받다가 연결이 끊겼습니다"));
     }
 
     file.sync_all().map_err(write_failure)
 }
 
 fn verify(asset: &Asset, path: &Path) -> Result<File> {
-    let read_failure =
-        |error: io::Error| unchanged(format!("받은 파일을 다시 읽지 못했습니다: {error}"));
+    let read_failure = |error: io::Error| failed_io("받은 파일을 다시 읽지 못했습니다", &error);
     let mut file = while_held(&[ERROR_SHARING_VIOLATION], || {
         OpenOptions::new()
             .read(true)
@@ -586,11 +598,8 @@ fn verify(asset: &Asset, path: &Path) -> Result<File> {
 }
 
 fn check_first_run(program: &Path, expected: Version, limit: Duration) -> Result<()> {
-    let reported = first_line_of_version(program, limit).map_err(|error| {
-        unchanged(format!(
-            "받은 프로그램이 이 PC에서 실행되지 않습니다: {error}"
-        ))
-    })?;
+    let reported = first_line_of_version(program, limit)
+        .ok_or_else(|| unchanged("받은 프로그램이 이 PC에서 실행되지 않습니다"))?;
     let matches = reported
         .split_whitespace()
         .any(|word| Version::parse(word) == Some(expected));
@@ -603,7 +612,7 @@ fn check_first_run(program: &Path, expected: Version, limit: Duration) -> Result
     Ok(())
 }
 
-fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> {
+fn first_line_of_version(program: &Path, limit: Duration) -> Option<String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const LONGEST_REPLY: u64 = 4096;
     let deadline = Instant::now() + limit;
@@ -617,7 +626,8 @@ fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> 
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
         })
-    })?;
+    })
+    .ok()?;
 
     let (sender, receiver) = mpsc::channel();
     if let Some(output) = child.stdout.take() {
@@ -629,23 +639,20 @@ fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> 
     }
 
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.try_wait().ok()? {
             break status;
         }
 
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "정해진 시간 안에 끝나지 않았습니다",
-            ));
+            return None;
         }
 
         std::thread::sleep(Duration::from_millis(5));
     };
     if !status.success() {
-        return Err(io::Error::other(format!("종료 코드 {status}")));
+        return None;
     }
 
     let reply = receiver
@@ -653,7 +660,7 @@ fn first_line_of_version(program: &Path, limit: Duration) -> io::Result<String> 
         .unwrap_or_default();
     let reply = String::from_utf8_lossy(&reply);
 
-    Ok(reply.lines().next().unwrap_or_default().to_string())
+    Some(reply.lines().next().unwrap_or_default().to_string())
 }
 
 enum Arrival {
@@ -674,7 +681,7 @@ impl Response {
         const PARTS_IN_FLIGHT: usize = 8;
         let address = Address::parse(url)
             .filter(|address| address.secure || plain_http)
-            .ok_or_else(|| Error::stopped("받을 주소가 올바른 HTTPS 주소가 아닙니다."))?;
+            .ok_or_else(|| unchanged("받을 주소가 올바른 HTTPS 주소가 아닙니다"))?;
 
         let (sender, arrivals) = mpsc::sync_channel(PARTS_IN_FLIGHT);
         let silence = limits.silence;
@@ -744,23 +751,18 @@ fn timed_out() -> Error {
 }
 
 fn network_failure(error: &io::Error) -> Error {
-    let Some(code) = error.raw_os_error() else {
-        return Error::new(
-            ErrorKind::Io,
-            "Windows의 통신 기능(winhttp.dll)을 쓸 수 없습니다.",
-        );
-    };
-    let reason = match code {
-        http::ERROR_TIMEOUT => "서버가 제때 답하지 않았습니다",
-        http::ERROR_NAME_NOT_RESOLVED | http::ERROR_CANNOT_CONNECT => {
+    let reason = match error.raw_os_error() {
+        None => "Windows의 인터넷 연결 기능을 쓸 수 없어 업데이트하지 못했습니다",
+        Some(http::ERROR_TIMEOUT) => "서버가 제때 응답하지 않았습니다",
+        Some(http::ERROR_NAME_NOT_RESOLVED | http::ERROR_CANNOT_CONNECT) => {
             "서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요"
         }
-        http::ERROR_CONNECTION_ERROR => "서버와의 연결이 끊겼습니다",
-        http::ERROR_SECURE_FAILURE => "서버의 보안 인증서를 확인하지 못해 멈췄습니다",
-        _ => "서버와 통신하지 못했습니다",
+        Some(http::ERROR_CONNECTION_ERROR) => "서버와의 연결이 끊겼습니다",
+        Some(http::ERROR_SECURE_FAILURE) => "서버의 보안 인증서를 확인하지 못해 멈췄습니다",
+        Some(_) => "서버와 통신하지 못했습니다",
     };
 
-    Error::new(ErrorKind::Io, format!("{reason} (오류 {code})."))
+    with_old_program(ErrorKind::Io, reason)
 }
 
 const DEEPEST_JSON: usize = 64;
@@ -1026,6 +1028,8 @@ mod tests {
     const CHILD_TEST: &str = "update::tests::child_process_updates_itself";
     const OLD_PROGRAM: &[u8] = b"the program in use";
     const SIMULTANEOUS: usize = 6;
+    const REFUSED: &str = "업데이트 요청이 거절되었습니다. 한 시간쯤 뒤에 다시 실행하세요. \
+                           회사 인터넷이면 막혀 있을 수 있습니다. 쓰던";
 
     pub(super) fn reached(stage: &str) {
         if std::env::var(STOP_STAGE).is_ok_and(|wanted| wanted == stage) {
@@ -1314,11 +1318,33 @@ mod tests {
     }
 
     #[track_caller]
+    fn assert_reads_well(error: &Error) {
+        let message = &error.message;
+        assert!(
+            message.ends_with(". 쓰던 프로그램은 그대로입니다."),
+            "{message}"
+        );
+        for unwanted in [
+            "..",
+            "HTTP ",
+            "바이트",
+            "오류 ",
+            "os error",
+            "exit code",
+            "답",
+        ] {
+            let found = message.replace("응답", "").contains(unwanted);
+            assert!(!found, "{message}");
+        }
+    }
+
+    #[track_caller]
     fn assert_refused(setup: &Setup, expected: &str) {
         let (folder, program) = Folder::with_program();
         let started = Instant::now();
         let error = run_update(setup, &program).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
+        assert_reads_well(&error);
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(fs::read(&program).unwrap(), OLD_PROGRAM);
         assert_eq!(folder.names(), ["sm.exe"]);
@@ -1364,6 +1390,7 @@ mod tests {
         setup.plain_http = false;
         let error = fetch_latest(&setup).err().unwrap();
         assert!(error.message.contains("HTTPS"), "{}", error.message);
+        assert_reads_well(&error);
         assert!(server.requests.lock().unwrap().is_empty());
     }
 
@@ -1445,16 +1472,16 @@ mod tests {
     #[test]
     fn every_cut_or_changed_reply_is_survived() {
         let reply = describe("0.2.0", b"program").json("https://host");
-        assert!(Release::read(&reply).is_some());
+        assert!(Release::read(&reply).is_ok());
         for end in 0..reply.len() {
-            assert!(Release::read(&reply[..end]).is_none());
+            assert!(Release::read(&reply[..end]).is_err());
         }
 
         for position in 0..reply.len() {
             for byte in [0, b'"', b'\\', b'{', b']', b'9', 0xff] {
                 let mut changed = reply.clone();
                 changed[position] = byte;
-                if let Some(release) = Release::read(&changed) {
+                if let Ok(release) = Release::read(&changed) {
                     let _ = release.asset(MIB);
                 }
             }
@@ -1569,17 +1596,46 @@ mod tests {
         let half = program[..program.len() / 2].to_vec();
         let cases = [
             (Reply::CutShort(half, program.len()), "끊겼습니다"),
-            (Reply::Body(404, Vec::new()), "HTTP 404"),
-            (Reply::Body(500, Vec::new()), "HTTP 500"),
-            (Reply::Silent, "제때 답하지 않았습니다"),
-            (Reply::SlowHeader, "제때 답하지 않았습니다"),
-            (Reply::SlowBody, "제때 답하지 않았습니다"),
+            (Reply::Body(404, Vec::new()), "받아들이지 않았습니다"),
+            (Reply::Body(403, Vec::new()), REFUSED),
+            (Reply::Body(500, Vec::new()), "받아들이지 않았습니다"),
+            (Reply::Silent, "제때 응답하지 않았습니다"),
+            (Reply::SlowHeader, "제때 응답하지 않았습니다"),
+            (Reply::SlowBody, "제때 응답하지 않았습니다"),
             (Reply::Endless, "큽니다"),
         ];
         for (reply, expected) in cases {
             let server = Server::with_file(describe("0.2.0", &program), reply);
             assert_refused(&hurried(&server), expected);
         }
+    }
+
+    #[test]
+    fn every_network_failure_reads_well() {
+        let missing = network_failure(&io::Error::from(io::ErrorKind::Unsupported));
+        assert_eq!(
+            missing.message,
+            "Windows의 인터넷 연결 기능을 쓸 수 없어 업데이트하지 못했습니다. \
+             쓰던 프로그램은 그대로입니다."
+        );
+        for code in [0, 12002, 12007, 12029, 12030, 12152, 12175] {
+            assert_reads_well(&network_failure(&io::Error::from_raw_os_error(code)));
+        }
+
+        for status in [204, 304, 400, 403, 404, 429, 500] {
+            assert_reads_well(&refused_by_server(status));
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_reported() {
+        let server = Server::replying(Reply::Body(404, Vec::new()));
+        let (folder, program) = Folder::with_program();
+        fs::remove_file(&program).unwrap();
+        let error = run_update(&setup(&server), &program).unwrap_err();
+        assert!(error.message.contains("되돌리지 못했습니다"), "{error}");
+        assert_reads_well(&error);
+        assert!(folder.names().is_empty());
     }
 
     #[test]
@@ -1591,12 +1647,20 @@ mod tests {
             ),
             (Reply::Body(200, b"{}".to_vec()), "읽을 수 없습니다"),
             (Reply::Body(200, vec![b' '; 100_000]), "너무 깁니다"),
-            (Reply::Body(403, Vec::new()), "잠시 막았습니다"),
-            (Reply::Body(429, Vec::new()), "잠시 막았습니다"),
-            (Reply::Body(503, Vec::new()), "HTTP 503"),
-            (Reply::Silent, "제때 답하지 않았습니다"),
-            (Reply::SlowHeader, "제때 답하지 않았습니다"),
-            (Reply::SlowBody, "제때 답하지 않았습니다"),
+            (Reply::Body(403, Vec::new()), REFUSED),
+            (Reply::Body(429, Vec::new()), REFUSED),
+            (
+                Reply::Body(200, br#"{"tag_name":"v0.2.0-beta","assets":[]}"#.to_vec()),
+                "최신 버전 정보를 읽지 못했습니다 (이름표: v0.2.0-beta). 쓰던",
+            ),
+            (
+                Reply::Body(200, br#"{"tag_name":"0.2.0","assets":[]}"#.to_vec()),
+                "최신 버전 정보를 읽지 못했습니다 (이름표: 0.2.0). 쓰던",
+            ),
+            (Reply::Body(503, Vec::new()), "받아들이지 않았습니다"),
+            (Reply::Silent, "제때 응답하지 않았습니다"),
+            (Reply::SlowHeader, "제때 응답하지 않았습니다"),
+            (Reply::SlowBody, "제때 응답하지 않았습니다"),
         ];
         for (reply, expected) in cases {
             let server = Server::replying(reply);
@@ -1605,7 +1669,10 @@ mod tests {
 
         let mut unreachable = setup(&Server::replying(Reply::Silent));
         unreachable.latest_release = "http://127.0.0.1:1/latest".to_string();
-        assert_refused(&unreachable, "연결하지 못했습니다");
+        assert_refused(
+            &unreachable,
+            "서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요. 쓰던",
+        );
     }
 
     #[test]
@@ -1625,7 +1692,10 @@ mod tests {
             (without_digest, "지문을"),
             (short_digest, "지문을"),
             (other_digest, "지문을"),
-            (too_large, "너무 커서"),
+            (
+                too_large,
+                "새 버전 0.2.0의 파일이 너무 커서 받지 않았습니다 (17MB, 한도 16MB). 쓰던",
+            ),
             (other_name, "sm.exe가 없습니다"),
         ] {
             let server = Server::with_file(description, Reply::Body(200, program.clone()));
@@ -1639,10 +1709,13 @@ mod tests {
         let cases = [
             (new_program("sm 0.3.0"), "알린 버전이"),
             (new_program("sm 0.2.01x"), "알린 버전이"),
-            (new_program("fail"), "실행되지 않습니다"),
-            (new_program("hang"), "실행되지 않습니다"),
-            (b"not a program".to_vec(), "실행되지 않습니다"),
-            (Vec::new(), "실행되지 않습니다"),
+            (new_program("fail"), "이 PC에서 실행되지 않습니다. 쓰던"),
+            (new_program("hang"), "이 PC에서 실행되지 않습니다. 쓰던"),
+            (
+                b"not a program".to_vec(),
+                "이 PC에서 실행되지 않습니다. 쓰던",
+            ),
+            (Vec::new(), "이 PC에서 실행되지 않습니다. 쓰던"),
         ];
         for (program, expected) in cases {
             let server = Server::offering("0.2.0", program);
@@ -1670,6 +1743,7 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.message.contains("쓸 권한이 없습니다"), "{error}");
         assert!(error.message.contains("0.2.0"), "{error}");
+        assert_reads_well(&error);
         assert_eq!(server.file_requests(), 0);
         assert_eq!(fs::read(&program).unwrap(), OLD_PROGRAM);
         assert_eq!(folder.names(), ["sm.exe"]);
@@ -1686,7 +1760,7 @@ mod tests {
             .unwrap();
         let error = run_update(&setup(&server), &program).unwrap_err();
         assert!(error.message.contains("바꾸지 못했습니다"), "{error}");
-        assert!(error.message.contains("그대로입니다"), "{error}");
+        assert_reads_well(&error);
         drop(held);
         assert_eq!(fs::read(&program).unwrap(), OLD_PROGRAM);
         assert_eq!(folder.names(), ["sm.exe"]);
@@ -1699,7 +1773,7 @@ mod tests {
         let error = target
             .replace_with(&folder.0.join("missing"), false)
             .unwrap_err();
-        assert!(error.message.contains("그대로입니다"), "{error}");
+        assert_reads_well(&error);
         assert_eq!(fs::read(&program).unwrap(), OLD_PROGRAM);
         assert_eq!(folder.names(), ["sm.exe"]);
     }
@@ -2024,5 +2098,6 @@ mod tests {
         first.kill().unwrap();
         first.wait().unwrap();
         assert!(error.message.contains("다른 업데이트가 진행 중"), "{error}");
+        assert_reads_well(&error);
     }
 }
