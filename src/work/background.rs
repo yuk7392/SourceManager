@@ -19,9 +19,10 @@ impl<T: Send + 'static> Background<T> {
 }
 
 impl<T> Background<T> {
-    pub fn finish(mut self) -> Option<T> {
-        match self.thread.take()?.join() {
-            Ok(result) => Some(result),
+    pub fn finish(mut self) -> T {
+        let thread = self.thread.take().expect("finished only once");
+        match thread.join() {
+            Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }

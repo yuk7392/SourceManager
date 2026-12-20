@@ -138,7 +138,7 @@ impl Scanning {
     }
 
     pub fn finish(self, tracked: &TrackedNames) -> Result<Scan> {
-        let mut parts = self.walker.finish().unwrap_or(Ok(Vec::new()))?;
+        let mut parts = self.walker.finish()?;
         let mut whole = Scan::default();
         loop {
             let mut dirs = Vec::new();

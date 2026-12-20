@@ -54,7 +54,7 @@ impl Surveying {
 
     pub fn finish(self, store: &Store, tree: Id, also_tracked: &[Id]) -> Result<Survey> {
         let folder = &self.folder;
-        let known = self.remembering.finish().flatten();
+        let known = self.remembering.finish();
         let mut has_news = known
             .as_ref()
             .is_none_or(|known| known.has_news || known.listing.tree != tree);
