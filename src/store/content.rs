@@ -10,7 +10,6 @@ use crate::codec::chunker::{Chunker, MAX_CHUNK};
 use crate::{Error, Result};
 
 const INLINE_LIMIT: usize = 4 * 1024 * 1024;
-const FRONT_SIZE: usize = 64 * 1024;
 const READ_SIZE: usize = 1024 * 1024;
 const MOST_THREADS: usize = 16;
 const MOST_READERS: usize = 8;
@@ -66,7 +65,7 @@ pub fn compute_ref(reader: &mut dyn Read) -> Result<Ref> {
 pub fn split(reader: &mut dyn Read, put: Put) -> Result<Ref> {
     static LARGE_FILE: Mutex<()> = Mutex::new(());
 
-    let mut front = Vec::with_capacity(FRONT_SIZE);
+    let mut front = Vec::new();
     reader.take(INLINE_LIMIT as u64).read_to_end(&mut front)?;
     let chunks = if front.len() < INLINE_LIMIT {
         split_inline(&front, put)?
