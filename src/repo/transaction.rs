@@ -6,8 +6,8 @@ use crate::store::{
     FileChange, FileValue, Id, JournalState, Op, OpKind, Ref, State, Store, Writer, parallel_map,
 };
 use crate::work::{
-    Folder, FolderGoals, Held, Listing, Opened, Step, Surroundings, Survey, Surveying, Unreadable,
-    WorkFile, load_cache, pack_cache, read_stable,
+    Folder, FolderGoals, Held, Listing, Opened, Place, Step, Surroundings, Survey, Surveying,
+    Unreadable, WorkFile, load_cache, pack_cache, read_stable,
 };
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
@@ -210,6 +210,23 @@ impl Transaction {
 
         refuse_unreadable(&self.folder, &unreadable)?;
         Ok(files)
+    }
+
+    pub(super) fn files_in_other_case<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p WPath> + Clone,
+    ) -> Result<Vec<(&'p WPath, WPath)>> {
+        let mut surroundings = Surroundings::around(&self.folder, paths.clone())?;
+        let mut found = Vec::new();
+        for path in paths {
+            if let Place::File(actual) = surroundings.look(path)?
+                && actual != *path
+            {
+                found.push((path, actual));
+            }
+        }
+
+        Ok(found)
     }
 
     pub fn commit(self, plan: Plan) -> Result<Id> {

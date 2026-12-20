@@ -233,6 +233,22 @@ fn folders_before(
     Ok((Folders { goals, settled }, after))
 }
 
+struct Reversed {
+    path: WPath,
+    goal: Option<FileValue>,
+    left: Option<FileValue>,
+}
+
+impl Reversed {
+    fn extra(path: &WPath) -> Self {
+        Self {
+            path: path.clone(),
+            goal: None,
+            left: None,
+        }
+    }
+}
+
 fn is_same_content(file: Option<&WorkFile>, value: Option<&FileValue>) -> bool {
     file.and_then(|file| file.content) == value.map(|value| value.content)
 }
@@ -269,46 +285,74 @@ fn reverse(
         .flatten()
         .map(|value| value.content)
         .collect();
-    let paths: Vec<WPath> = target
+    let mut items: Vec<Reversed> = target
         .file_changes()
-        .map(|change| change.path.clone())
+        .map(|change| Reversed {
+            path: change.path.clone(),
+            goal: change.before,
+            left: change.after,
+        })
         .collect();
+    let mut known: HashSet<WPath> = items.iter().map(|item| item.path.clone()).collect();
+    for change in reversal.later.iter().flat_map(Op::file_changes) {
+        if known.insert(change.path.clone()) {
+            items.push(Reversed::extra(&change.path));
+        }
+    }
+
+    let paths: Vec<WPath> = items.iter().map(|item| item.path.clone()).collect();
     let listing = transaction.cached_listing();
-    let files = transaction.files_at(&paths, &stored, listing.as_ref())?;
+    let mut files = transaction.files_at(&paths, &stored, listing.as_ref())?;
+    let missing = items
+        .iter()
+        .zip(&files)
+        .filter(|(item, file)| item.goal.is_some() && file.is_none())
+        .map(|(item, _)| &item.path);
+    let mut renamed = HashSet::new();
+    let mut extra = Vec::new();
+    for (path, actual) in transaction.files_in_other_case(missing)? {
+        if !known.contains(&actual) {
+            renamed.insert(path.clone());
+            extra.push(actual);
+        }
+    }
+
+    files.extend(transaction.files_at(&extra, &stored, listing.as_ref())?);
+    items.extend(extra.iter().map(Reversed::extra));
 
     let mut steps = Vec::new();
     let mut changes = Vec::new();
     let mut edited = Vec::new();
-    for (change, file) in target.file_changes().zip(files) {
-        let goal = change.before;
+    for (item, file) in items.iter().zip(files) {
+        let goal = item.goal;
         let is_at_goal = is_same_content(file.as_ref(), goal.as_ref());
-        let earlier_befores = || later.iter().filter_map(|befores| befores.get(&change.path));
-        let is_expected = is_same_content(file.as_ref(), change.after.as_ref());
+        let earlier_befores = || later.iter().filter_map(|befores| befores.get(&item.path));
+        let is_expected = is_same_content(file.as_ref(), item.left.as_ref());
         let is_left_by_interruption = was_interrupted
             && (is_at_goal
-                || file.is_none() && goal.is_some() && change.after.is_some()
+                || file.is_none() && goal.is_some() && item.left.is_some()
                 || earlier_befores().any(|value| is_same_content(file.as_ref(), value.as_ref())));
         if !is_at_goal && !is_expected && !is_left_by_interruption {
-            edited.push(&change.path);
+            edited.extend((!renamed.contains(&item.path)).then_some(&item.path));
         }
 
         let actual = file.as_ref().and_then(value_of);
         if actual != goal {
             steps.push(Step {
-                path: change.path.clone(),
+                path: item.path.clone(),
                 before: file,
                 after: goal,
             });
         }
 
         let before = if was_interrupted && (is_expected || is_left_by_interruption) {
-            earlier_befores().next().copied().unwrap_or(change.after)
+            earlier_befores().next().copied().unwrap_or(item.left)
         } else {
             actual
         };
         if before != goal {
             changes.push(FileChange {
-                path: change.path.clone(),
+                path: item.path.clone(),
                 before,
                 after: goal,
             });

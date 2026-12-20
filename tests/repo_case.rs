@@ -167,3 +167,64 @@ fn a_folder_of_ignored_files_gets_its_name_back() {
         place.assert_sound();
     }
 }
+
+#[test]
+fn undo_goes_on_after_a_folder_changed_only_in_case() {
+    let place = Place::new("case-undo");
+    place.write("dir/a", "1");
+    place.write("dir/b", "1");
+    place.commit("1");
+    place.write("dir/a", "2");
+    place.repo().restore(&[wpath("dir/a")], None).unwrap();
+    rename(&place, "dir", "DIR");
+    let before = place.picture();
+    let refused = place.repo().undo(false).unwrap_err();
+    assert!(refused.message.contains("DIR/a"), "{refused}");
+    assert!(!refused.message.contains("dir/a"), "{refused}");
+    assert_same(&place.picture(), &before, "refused");
+    place.repo().undo(true).unwrap();
+    assert_eq!(place.read("dir/a"), "2");
+    assert!(place.exists("dir/a") && place.exists("dir/b") && !place.exists("DIR/a"));
+    place.repo().redo(false).unwrap();
+    assert_same(&place.picture(), &before, "redo");
+    place.repo().undo(false).unwrap();
+    assert_eq!(place.read("dir/a"), "2");
+    place.assert_sound();
+}
+
+#[test]
+fn undo_goes_on_after_a_file_changed_only_in_case() {
+    let place = Place::new("case-undo-file");
+    place.write("a.txt", "1");
+    place.commit("1");
+    place.write("a.txt", "2");
+    place.repo().restore(&[wpath("a.txt")], None).unwrap();
+    fs::rename(place.path("a.txt"), place.path("A.TXT")).unwrap();
+    let before = place.picture();
+    let refused = place.repo().undo(false).unwrap_err().message;
+    assert!(refused.contains("\n  A.TXT\n"), "{refused}");
+    place.repo().undo(true).unwrap();
+    assert_eq!(place.read("a.txt"), "2");
+    assert!(place.exists("a.txt") && !place.exists("A.TXT"));
+    place.repo().redo(false).unwrap();
+    assert_same(&place.picture(), &before, "redo");
+}
+
+#[test]
+fn undo_brings_back_a_removed_file_beside_its_other_spelling() {
+    let place = Place::new("case-undo-removed");
+    place.write("x", "1");
+    place.commit("0");
+    place.repo().create_branch("b", None).unwrap();
+    place.write("a", "1");
+    place.commit("1");
+    place.repo().switch("b", false).unwrap();
+    place.write("A", "mine");
+    let refused = place.repo().undo(false).unwrap_err();
+    assert!(refused.message.contains("\n  A\n"), "{refused}");
+    place.repo().undo(true).unwrap();
+    assert!(place.exists("a") && !place.exists("A"));
+    place.repo().redo(false).unwrap();
+    assert!(place.exists("A") && !place.exists("a"));
+    assert_eq!(place.read("A"), "mine");
+}

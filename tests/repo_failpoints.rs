@@ -93,6 +93,7 @@ fn run(repo: &Repo, command: &str) -> Result<()> {
             let copy = folder.join("usb").join("project");
             Repo::clone(&copy, &folder.join("cloned"), &mut |_, _, _| {}).map(drop)
         }
+        "undo by force" => repo.undo(true).map(drop),
         "clone beside" => {
             let folder = repo.root().parent().unwrap();
             let copy = folder.join("usb").join("project");
@@ -730,4 +731,41 @@ fn putting_back_gives_every_folder_the_access_it_had() {
             assert!(access_of(&private) == before, "{is_replaced} {access}");
         }
     }
+}
+
+#[test]
+fn an_undo_across_a_renamed_folder_survives_being_killed() {
+    let mut deaths = 0;
+    for point in work_points::names().iter().chain(store_points::names()) {
+        let place = Place::new("killed-case");
+        place.write("dir/a", "1");
+        place.write("dir/b", "1");
+        place.commit("1");
+        place.write("dir/a", "2");
+        place.repo().restore(&[wpath("dir/a")], None).unwrap();
+        fs::rename(place.path("dir"), place.path("between")).unwrap();
+        fs::rename(place.path("between"), place.path("DIR")).unwrap();
+        let before = place.picture();
+        if run_child(&place, "undo by force", &[("SM_FAILPOINT", point)]) != End::Died {
+            continue;
+        }
+
+        deaths += 1;
+        if place.repo().status().unwrap().interrupted.is_some() {
+            place.repo().undo(false).unwrap();
+            assert_same_files(&place.picture().files, &before.files, point);
+        }
+
+        if place.picture().files == before.files {
+            place.repo().undo(true).unwrap();
+        }
+
+        assert_eq!(place.read("dir/a"), "2", "{point}");
+        assert!(!place.exists("DIR/a"), "{point}");
+        place.repo().redo(false).unwrap();
+        assert_same_files(&place.picture().files, &before.files, point);
+        place.assert_sound();
+    }
+
+    assert!(deaths >= 8, "{deaths}");
 }
