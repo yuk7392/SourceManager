@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{head_commit, pending, timestamp, tree_of};
+use super::{head_commit, timestamp, tree_of};
 use crate::store::{
     FileChange, FileValue, Id, JournalState, Op, OpKind, Ref, State, Store, Writer, parallel_map,
 };
@@ -237,7 +237,7 @@ impl Transaction {
             }
 
             if let Err(error) = self.writer.publish(&op_id) {
-                if pending::is_unsettled(&error) {
+                if error.kind == ErrorKind::Unsettled {
                     return Err(explain_unsettled(error));
                 }
 
@@ -274,7 +274,7 @@ impl Transaction {
             });
         if is_moved.is_ok() {
             let bytes = pack_cache(&self.folder, self.writer.project(), &listing);
-            pending::save_cache(&self.writer, &bytes);
+            self.writer.save_cache(&bytes);
         }
     }
 }
@@ -297,7 +297,7 @@ fn give_up(writer: &mut Writer, error: Error, is_restored: bool) -> Error {
 }
 
 fn explain_unsettled(error: Error) -> Error {
-    if !pending::is_unsettled(&error) {
+    if error.kind != ErrorKind::Unsettled {
         return error;
     }
 
@@ -366,6 +366,6 @@ pub fn refuse_unreadable<'a>(unreadable: impl IntoIterator<Item = &'a Unreadable
 pub fn save_news(folder: &Folder, store: &Store, survey: &Survey) {
     if survey.has_news() {
         let bytes = pack_cache(folder, store.project(), &survey.listing);
-        pending::try_save_cache(store, &bytes);
+        store.try_save_cache(&bytes);
     }
 }

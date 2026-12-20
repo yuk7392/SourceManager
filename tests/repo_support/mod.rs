@@ -109,16 +109,16 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            clear_readonly(&self.dir);
-            let _ = fs::remove_dir_all(&self.dir);
-        }
+        clear_readonly(&self.dir);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 fn clear_readonly(dir: &Path) {
     for item in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let kind = item.file_type().unwrap();
+        let Ok(kind) = item.file_type() else {
+            continue;
+        };
         if kind.is_symlink() {
             continue;
         }

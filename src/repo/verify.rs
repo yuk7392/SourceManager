@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Repo, pending};
+use super::Repo;
 use crate::store::{
     CheckReport, ChunkList, Commit, Id, JournalState, Kind, Object, Op, Ref, RefKind, State, Store,
     Tree, parallel_map,
@@ -67,9 +67,8 @@ impl Repo {
             .collect();
         let links = Links::check(&store, &lost, trees, files)?;
         walk.name_affected(&links);
-        let has_loss = pending::has_loss(&check) || !walk.affected.is_empty();
         Ok(VerifyReport {
-            is_sound: !has_loss && !check.is_journal_damaged,
+            is_sound: !check.has_losses() && walk.affected.is_empty(),
             check,
             commits: walk.commits.len(),
             commands: walk.commands.len(),
@@ -360,7 +359,15 @@ impl<'a> Links<'a> {
 
 fn is_readable(store: &Store, lost: &HashSet<Id>, content: &Ref) -> Result<bool> {
     let is_blob = |id: &Id, size| {
-        Ok(!lost.contains(id) && pending::has_kind_and_size(store, id, Kind::Blob, size)?)
+        if lost.contains(id) {
+            return Ok(false);
+        }
+
+        match store.info(id) {
+            Ok(info) => Ok(info.is_some_and(|info| info.kind == Kind::Blob && info.size == size)),
+            Err(error) if error.kind == ErrorKind::Damaged => Ok(false),
+            Err(error) => Err(error),
+        }
     };
     match content.kind {
         RefKind::Blob => is_blob(&content.id, content.size),

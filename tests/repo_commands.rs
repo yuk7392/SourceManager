@@ -737,6 +737,37 @@ fn damage_is_named_by_commit_and_path() {
 }
 
 #[test]
+fn a_damaged_store_never_replaces_a_good_copy() {
+    let place = Place::new("repo-damage-copy");
+    place.write("a", "온전한 내용");
+    place.commit("1");
+    let files = snapshot(&place.root);
+    let copy = place.beside("copy");
+    place.repo().backup(&copy, &mut |_, _, _| {}).unwrap();
+    place.write("b", "나중에 깨질 내용");
+    place.commit("2");
+    let data = place.root.join(".sm/data/000000.dat");
+    let mut bytes = fs::read(&data).unwrap();
+    let needle = "나중에 깨질".as_bytes();
+    let position = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("short files are stored as they are");
+    bytes[position] ^= 1;
+    fs::write(&data, &bytes).unwrap();
+    for _ in 0..2 {
+        let refused = message_of(place.repo().backup(&copy, &mut |_, _, _| {}));
+        assert!(refused.contains("손상"), "{refused}");
+    }
+
+    let new = place.beside("new");
+    Repo::clone(&copy.join("project"), &new, &mut |_, _, _| {}).unwrap();
+    assert_same_files(&snapshot(&new), &files, "the copy from before");
+    let repo = Repo::open(&new).unwrap();
+    assert!(repo.verify(&mut |_, _| {}).unwrap().is_sound);
+}
+
+#[test]
 fn nothing_to_do_is_said_and_not_recorded() {
     let place = Place::new("repo-nothing");
     assert!(place.repo().status().unwrap().changes.is_empty());

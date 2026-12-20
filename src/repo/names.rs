@@ -1,4 +1,4 @@
-use super::{find_branch, head_commit, pending};
+use super::{find_branch, head_commit};
 use crate::store::{Commit, Id, Kind, State, Store};
 use crate::{Error, ErrorKind, Result, wpath};
 
@@ -108,7 +108,7 @@ fn find_base(store: &Store, state: &State, name: &str) -> Result<Id> {
     }
 
     let mut matches = if is_number && name.len() <= 64 {
-        pending::ids_with_prefix(store, Kind::Commit, &name.to_ascii_lowercase())?
+        store.ids_with_prefix(Kind::Commit, &name.to_ascii_lowercase())?
     } else {
         Vec::new()
     };

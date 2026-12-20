@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::status::unsaved_changes;
 use super::transaction::Plan;
-use super::{Reading, Repo, STORE_DIR, head_commit, pending, real_path, tree_of};
+use super::{Reading, Repo, STORE_DIR, head_commit, real_path, tree_of};
 use crate::store::{CheckReport, FileValue, Id, Store, Writer};
 use crate::work::{Folder, Held, Listing, Step, WorkFile, list_files, pack_cache};
 use crate::wpath::WPath;
@@ -57,7 +57,7 @@ impl Repo {
             progress(CopyStep::Copying, done, total);
         })?;
         let check = mirror.check(&mut |done, total| progress(CopyStep::Checking, done, total))?;
-        if pending::has_loss(&check) {
+        if check.has_losses() {
             return Err(Error::damaged(format!(
                 "사본을 검사했더니 손상되어 있어 새 사본으로 인정하지 않았습니다: {}\n\
                  `sm verify`로 원본이 온전한지 확인하세요. 원본이 온전하면 사본이 있는 드라이브에 \
@@ -134,7 +134,7 @@ fn remember(repo: &Repo, tree: Id, placed: Vec<(WPath, Option<WorkFile>)>) -> Re
     listing.move_to(&writer, tree)?;
     listing.patch(Vec::new(), placed);
     let bytes = pack_cache(&repo.folder()?, writer.project(), &listing);
-    pending::save_cache(&writer, &bytes);
+    writer.save_cache(&bytes);
     writer.finish();
     Ok(())
 }
@@ -167,7 +167,7 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
     let check = mirror.check(&mut |done, total| {
         progress(CopyStep::Checking, done, total);
     })?;
-    if pending::has_loss(&check) {
+    if check.has_losses() {
         return Err(Error::damaged(format!(
             "사본이 손상되어 있어 새 폴더를 만들지 않았습니다: {}",
             win::show_path(store.root())

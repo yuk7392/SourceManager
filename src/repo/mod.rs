@@ -8,7 +8,6 @@ mod merge;
 mod merge_trees;
 mod names;
 mod paths;
-mod pending;
 mod resolve;
 mod restore;
 mod selection;

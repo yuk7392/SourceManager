@@ -3,6 +3,7 @@
 mod repo_support;
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -108,6 +109,7 @@ fn run_child(place: &Place, command: &str, settings: &[(&str, &str)]) -> End {
         .env("SM_TEST_COMMAND", command)
         .env_remove("SM_FAILPOINT")
         .env_remove("SM_PLACE_FAILS")
+        .env_remove("SM_IO_ERROR")
         .envs(settings.iter().copied())
         .stdin(Stdio::null())
         .output()
@@ -126,6 +128,14 @@ fn points() -> Vec<String> {
     let once = store.clone().chain(work.clone());
     let later = work.flat_map(|name| [format!("{name}:2"), format!("{name}:4")]);
     once.map(|name| name.to_string()).chain(later).collect()
+}
+
+fn open_alone(path: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
 }
 
 fn assert_recovers(place: &Place, head: Id, before: &Picture, after: &Picture, when: &str) {
@@ -343,6 +353,55 @@ fn dying_while_putting_back_recovers() {
 }
 
 #[test]
+fn a_drive_that_fails_leaves_a_whole_state() {
+    let errors = store_points::error_names()
+        .iter()
+        .map(|name| name.to_string());
+    let pairs = ["head-confirm,head-revert", "head-confirm,journal-delete"];
+    let errors: Vec<String> = errors.chain(pairs.map(str::to_owned)).collect();
+    let mut unsettled = 0;
+    let mut put_back = 0;
+    for command in COMMANDS {
+        let model = pictures_of(command);
+        for error in &errors {
+            let place = Place::new(&format!("drive-{command}"));
+            set_up(&place, command);
+            let before = place.picture();
+            let head = place.head_op();
+            let when = format!("{command} with {error}");
+            let mut after = same_but_for_ids(&place, command, &model);
+            if command == "commit" {
+                after.state = before.state.clone();
+            }
+
+            let end = run_child(&place, command, &[("SM_IO_ERROR", error)]);
+            let is_published = place.head_op() != head;
+            let End::Refused(text) = end else {
+                assert!(is_published, "{when}: {end:?}");
+                place.assert_sound();
+                continue;
+            };
+            if text.contains("확인하지 못했습니다") {
+                unsettled += 1;
+                assert_same_files(&snapshot(&place.root), &after.files, &when);
+                if is_published {
+                    after.state = place.state();
+                }
+            } else {
+                put_back += text.contains("되돌렸습니다") as usize;
+                assert!(!is_published, "{when}: {text}");
+                assert_same(&place.picture(), &before, &when);
+            }
+
+            assert_recovers(&place, head, &before, &after, &when);
+        }
+    }
+
+    assert!(unsettled >= COMMANDS.len(), "{unsettled}");
+    assert!(put_back >= COMMANDS.len() - 1, "{put_back}");
+}
+
+#[test]
 fn an_undo_that_fails_keeps_the_interrupted_command() {
     let place = Place::new("undo-fails");
     set_up(&place, "switch");
@@ -351,6 +410,13 @@ fn an_undo_that_fails_keeps_the_interrupted_command() {
     assert_eq!(end, End::Died);
     assert!(place.repo().status().unwrap().interrupted.is_some());
     let half_done = snapshot(&place.root);
+    let locked = open_alone(&place.path("same"));
+    let lock = open_alone(&place.path("only/b/1"));
+    let refused = place.repo().undo(false).unwrap_err().message;
+    assert!(refused.contains("only/b/1"), "{refused}");
+    drop((locked, lock));
+    assert!(place.repo().status().unwrap().interrupted.is_some());
+    assert_same_files(&snapshot(&place.root), &half_done, "locked");
     for settings in [[("SM_PLACE_FAILS", "1")], [("SM_PLACE_FAILS", "3")]] {
         let end = run_child(&place, "undo", &settings);
         assert!(matches!(end, End::Refused(_)), "{end:?}");
