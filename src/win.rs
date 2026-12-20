@@ -464,16 +464,23 @@ pub fn list_dir(path: &Path, buffer: &mut DirBuffer) -> io::Result<Vec<DirEntry>
     let mut class = CLASS_ID_BOTH_DIRECTORY_RESTART;
 
     loop {
+        let is_first = class == CLASS_ID_BOTH_DIRECTORY_RESTART;
         match buffer.fill(&dir, class) {
             Ok(bytes) => parse_dir_entries(bytes, &mut entries),
-            Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) => return Ok(entries),
-            Err(error) if class == CLASS_ID_BOTH_DIRECTORY_RESTART && is_unsupported(&error) => {
-                return list_dir_without_ids(path);
-            }
+            Err(error) if is_end_of_listing(&error, is_first) => return Ok(entries),
+            Err(error) if is_first && is_unsupported(&error) => return list_dir_without_ids(path),
             Err(error) => return Err(error),
         }
 
         class = CLASS_ID_BOTH_DIRECTORY;
+    }
+}
+
+fn is_end_of_listing(error: &io::Error, is_first: bool) -> bool {
+    match error.raw_os_error() {
+        Some(ERROR_NO_MORE_FILES) => true,
+        Some(ERROR_FILE_NOT_FOUND) => is_first,
+        _ => false,
     }
 }
 
@@ -1221,6 +1228,18 @@ mod tests {
 
         let posix = DISPOSITION_DELETE | DISPOSITION_POSIX;
         assert_eq!(seen, [posix | DISPOSITION_IGNORE_READONLY, posix]);
+    }
+
+    #[test]
+    fn a_folder_that_lists_nothing_at_all_is_empty() {
+        let ends = |code: i32, is_first: bool| {
+            is_end_of_listing(&io::Error::from_raw_os_error(code), is_first)
+        };
+        assert!(ends(ERROR_FILE_NOT_FOUND, true));
+        assert!(!ends(ERROR_FILE_NOT_FOUND, false));
+        assert!(ends(ERROR_NO_MORE_FILES, true));
+        assert!(ends(ERROR_NO_MORE_FILES, false));
+        assert!(!ends(ERROR_ACCESS_DENIED, true));
     }
 
     #[test]
