@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "../temporary/mod.rs"]
+mod temporary;
+
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -13,30 +16,21 @@ use sourcemanager::store::{
     Branch, FileChange, FileValue, Id, JournalState, Op, OpKind, State, Store, Timestamp, Writer,
 };
 use sourcemanager::wpath::WPath;
+use temporary::Temporary;
 
-pub struct TempDir(PathBuf);
+pub struct TempDir(Temporary);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
-        let path =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(Temporary::new(name))
     }
 
     pub fn root(&self) -> PathBuf {
-        self.0.join(".sm")
+        self.join(".sm")
     }
 
     pub fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.dir().join(name)
     }
 }
 

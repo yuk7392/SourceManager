@@ -1,34 +1,33 @@
 #![allow(dead_code)]
 
+#[path = "../temporary/mod.rs"]
+mod temporary;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sourcemanager::Result;
 use sourcemanager::repo::{Change, ChangeKind, CommitOptions, Repo};
 use sourcemanager::store::{Id, State};
 use sourcemanager::wpath::{self, WPath};
+use temporary::Temporary;
 
 pub struct Place {
-    dir: PathBuf,
     pub root: PathBuf,
+    _temporary: Temporary,
 }
 
 impl Place {
     pub fn empty(name: &str) -> Self {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{name}-{}-{count}", std::process::id());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::create_dir_all(dir.join("project")).unwrap();
-        let dir = fs::canonicalize(dir).unwrap();
+        let temporary = Temporary::new(name);
+        fs::create_dir(temporary.dir().join("project")).unwrap();
         Self {
-            root: dir.join("project"),
-            dir,
+            root: fs::canonicalize(temporary.dir()).unwrap().join("project"),
+            _temporary: temporary,
         }
     }
 
@@ -43,7 +42,7 @@ impl Place {
     }
 
     pub fn beside(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+        self.root.with_file_name(name)
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -104,33 +103,6 @@ impl Place {
         let report = self.repo().verify(&mut |_, _| {}).unwrap();
         assert!(report.is_sound, "{report:?}");
         assert!(report.affected.is_empty(), "{report:?}");
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        clear_readonly(&self.dir);
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn clear_readonly(dir: &Path) {
-    for item in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(kind) = item.file_type() else {
-            continue;
-        };
-        if kind.is_symlink() {
-            continue;
-        }
-
-        if kind.is_dir() {
-            clear_readonly(&item.path());
-        } else if item
-            .metadata()
-            .is_ok_and(|data| data.file_attributes() & 1 != 0)
-        {
-            set_attributes(&item.path(), 0x80);
-        }
     }
 }
 
