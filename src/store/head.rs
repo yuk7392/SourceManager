@@ -3,11 +3,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::failpoint;
-use super::layout::{Layout, ProjectId, at, is_missing, retry, show, write_at};
+use super::layout::{Layout, ProjectId, at, is_missing, retry, write_at};
+use super::message;
 use super::object::Id;
 use super::record::Position;
 use crate::codec::sha256::sha256;
-use crate::{Error, Result, win};
+use crate::{Result, win};
 
 const HEAD_MAGIC: &[u8; 8] = b"SMHEAD1\0";
 const HEAD_LENGTH: usize = 108;
@@ -138,18 +139,18 @@ pub fn damaged_sheets(layout: &Layout, project: &ProjectId) -> Result<Vec<&'stat
     Ok(damaged)
 }
 
-fn newest(sheets: &[Option<Head>; 2]) -> Option<usize> {
+fn newest(sheets: &[Option<Head>; 2]) -> Option<(usize, Head)> {
     let sequence = |index: usize| sheets[index].map(|head| head.sequence);
     let index = (sequence(1) > sequence(0)) as usize;
-    sheets[index].map(|_| index)
+    sheets[index].map(|head| (index, head))
 }
 
 pub fn read_head(layout: &Layout, project: &ProjectId) -> Result<Head> {
     const ATTEMPTS: usize = 40;
     for attempt in 0..ATTEMPTS {
         let sheets = read_sheets(layout, project)?;
-        if let Some(index) = newest(&sheets) {
-            return Ok(sheets[index].unwrap_or(Head::UNPUBLISHED));
+        if let Some((_, head)) = newest(&sheets) {
+            return Ok(head);
         }
 
         if attempt + 1 < ATTEMPTS {
@@ -157,25 +158,21 @@ pub fn read_head(layout: &Layout, project: &ProjectId) -> Result<Head> {
         }
     }
 
-    Err(Error::damaged(format!(
-        "head.a와 head.b가 모두 손상되어 기록을 열 수 없습니다: {}",
-        show(layout.root())
-    )))
+    Err(message::damaged_store(layout))
 }
 
 pub fn write_head(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {
     let paths = layout.heads();
     let sheets = read_sheets(layout, project)?;
     let (first, second) = match newest(&sheets) {
-        Some(0) if sheets[1] != sheets[0] => (1, 0),
+        Some((0, _)) if sheets[1] != sheets[0] => (1, 0),
         _ => (0, 1),
     };
 
     let bytes = head.to_bytes(project);
     if let Err(error) = write_sheet(&paths[first], &bytes, true) {
-        if let Some(index) = newest(&sheets) {
-            let previous = sheets[index].map(|head| head.to_bytes(project));
-            let _ = write_sheet(&paths[first], &previous.unwrap_or_default(), false);
+        if let Some((_, previous)) = newest(&sheets) {
+            let _ = write_sheet(&paths[first], &previous.to_bytes(project), false);
         }
 
         return Err(error);
@@ -299,10 +296,10 @@ mod tests {
     #[test]
     fn the_newest_readable_sheet_wins() {
         assert_eq!(newest(&[None, None]), None);
-        assert_eq!(newest(&[Some(head(1)), None]), Some(0));
-        assert_eq!(newest(&[None, Some(head(1))]), Some(1));
-        assert_eq!(newest(&[Some(head(2)), Some(head(1))]), Some(0));
-        assert_eq!(newest(&[Some(head(1)), Some(head(2))]), Some(1));
-        assert_eq!(newest(&[Some(head(2)), Some(head(2))]), Some(0));
+        assert_eq!(newest(&[Some(head(1)), None]), Some((0, head(1))));
+        assert_eq!(newest(&[None, Some(head(1))]), Some((1, head(1))));
+        assert_eq!(newest(&[Some(head(2)), Some(head(1))]), Some((0, head(2))));
+        assert_eq!(newest(&[Some(head(1)), Some(head(2))]), Some((1, head(2))));
+        assert_eq!(newest(&[Some(head(2)), Some(head(2))]), Some((0, head(2))));
     }
 }

@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::object::{CHUNK_LIMIT, ChunkList, Id, Kind, Object, Ref, RefKind};
-use crate::codec::chunker::Chunker;
+use super::message;
+use super::object::{ChunkList, Id, Kind, Object, Ref, RefKind};
+use crate::codec::chunker::{Chunker, MAX_CHUNK};
 use crate::{Error, Result};
 
 const INLINE_LIMIT: usize = 4 * 1024 * 1024;
+const FRONT_SIZE: usize = 64 * 1024;
 const READ_SIZE: usize = 1024 * 1024;
 const MOST_THREADS: usize = 16;
 const MOST_READERS: usize = 8;
@@ -64,7 +66,7 @@ pub fn compute_ref(reader: &mut dyn Read) -> Result<Ref> {
 pub fn split(reader: &mut dyn Read, put: Put) -> Result<Ref> {
     static LARGE_FILE: Mutex<()> = Mutex::new(());
 
-    let mut front = Vec::new();
+    let mut front = Vec::with_capacity(FRONT_SIZE);
     reader.take(INLINE_LIMIT as u64).read_to_end(&mut front)?;
     let chunks = if front.len() < INLINE_LIMIT {
         split_inline(&front, put)?
@@ -159,7 +161,7 @@ fn cut_chunks(
     mut emit: impl FnMut(Vec<u8>) -> bool,
 ) -> Result<()> {
     let mut chunker = Chunker::new();
-    let mut chunk = Vec::with_capacity(CHUNK_LIMIT as usize);
+    let mut chunk = Vec::with_capacity(MAX_CHUNK);
     let mut buffer = front;
     let mut filled = buffer.len();
     while filled > 0 {
@@ -167,7 +169,7 @@ fn cut_chunks(
         while let Some(length) = chunker.feed(rest) {
             chunk.extend_from_slice(&rest[..length]);
             rest = &rest[length..];
-            let next = Vec::with_capacity(CHUNK_LIMIT as usize);
+            let next = Vec::with_capacity(MAX_CHUNK);
             if !emit(std::mem::replace(&mut chunk, next)) {
                 return Ok(());
             }
@@ -292,7 +294,7 @@ pub fn deliver_in_order(
 }
 
 pub fn not_a_file() -> Error {
-    Error::stopped("폴더는 파일처럼 읽을 수 없습니다.")
+    message::internal("폴더를 파일로 읽음")
 }
 
 #[cfg(test)]

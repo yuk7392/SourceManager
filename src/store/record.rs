@@ -10,11 +10,11 @@ use crate::codec::deflate::{compress, decompress};
 pub const HEADER_LENGTH: usize = 52;
 pub const FILE_HEADER_LENGTH: usize = 32;
 pub const FILE_LIMIT: u64 = 1 << 30;
+pub const SECTOR: usize = 4096;
 
 const MAGIC: &[u8; 4] = b"SMR1";
 const FILE_MAGIC: &[u8; 8] = b"SMDATA1\0";
 const CHECKED_LENGTH: usize = HEADER_LENGTH - 4;
-const ALIGNMENT: usize = 4096;
 const SEARCH_STEP: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,7 +97,14 @@ impl RecordHeader {
         })
     }
 
-    pub fn from_bytes_with_one_wrong(bytes: &[u8; HEADER_LENGTH]) -> Option<Self> {
+    pub fn recover(bytes: &[u8; HEADER_LENGTH]) -> Option<(Self, bool)> {
+        match Self::from_bytes(bytes) {
+            Some(header) => Some((header, false)),
+            None => Self::from_bytes_with_one_wrong(bytes).map(|header| (header, true)),
+        }
+    }
+
+    fn from_bytes_with_one_wrong(bytes: &[u8; HEADER_LENGTH]) -> Option<Self> {
         let matching = bytes[..4].iter().zip(MAGIC).filter(|(a, b)| a == b);
         if matching.count() < MAGIC.len() - 1 {
             return None;
@@ -119,7 +126,7 @@ impl RecordHeader {
     }
 
     pub fn length(&self) -> u64 {
-        HEADER_LENGTH as u64 + self.stored_length as u64
+        record_length(self.stored_length)
     }
 
     pub fn unpack(&self, stored: &[u8]) -> Option<Vec<u8>> {
@@ -134,6 +141,10 @@ impl RecordHeader {
         };
         (Id::of(self.kind, &payload) == self.id).then_some(payload)
     }
+}
+
+pub fn record_length(stored_length: u32) -> u64 {
+    HEADER_LENGTH as u64 + stored_length as u64
 }
 
 pub struct Packed<'a> {
@@ -213,16 +224,16 @@ struct AlignedBuffer {
 
 impl AlignedBuffer {
     fn new(capacity: usize) -> Self {
-        let bytes = vec![0; capacity + ALIGNMENT];
-        let misalignment = bytes.as_ptr() as usize % ALIGNMENT;
+        let bytes = vec![0; capacity + SECTOR];
+        let misalignment = bytes.as_ptr() as usize % SECTOR;
         Self {
-            shift: (ALIGNMENT - misalignment) % ALIGNMENT,
+            shift: (SECTOR - misalignment) % SECTOR,
             bytes,
         }
     }
 
     fn capacity(&self) -> usize {
-        self.bytes.len() - ALIGNMENT
+        self.bytes.len() - SECTOR
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -281,10 +292,10 @@ impl<R: ReadAt> Window<R> {
 
     fn load(&mut self, offset: u64, length: usize) -> io::Result<()> {
         let window_end = self.start + self.length as u64;
-        let new_start = offset - offset % ALIGNMENT as u64;
+        let new_start = offset - offset % SECTOR as u64;
         let is_jump = offset > window_end;
         let can_keep =
-            (self.start..window_end).contains(&new_start) && self.length.is_multiple_of(ALIGNMENT);
+            (self.start..window_end).contains(&new_start) && self.length.is_multiple_of(SECTOR);
         let kept = if can_keep {
             (window_end - new_start) as usize
         } else {
@@ -292,8 +303,8 @@ impl<R: ReadAt> Window<R> {
         };
 
         let needed = (offset - new_start) as usize + length;
-        let ahead = if is_jump { ALIGNMENT } else { self.block };
-        let target = needed.max(ahead).next_multiple_of(ALIGNMENT);
+        let ahead = if is_jump { SECTOR } else { self.block };
+        let target = needed.max(ahead).next_multiple_of(SECTOR);
         let kept_from = self.length - kept;
         if target > self.buffer.capacity() {
             let mut larger = AlignedBuffer::new(target);
@@ -316,7 +327,7 @@ impl<R: ReadAt> Window<R> {
                 read => read?,
             };
             self.length += count;
-            if count == 0 || count % ALIGNMENT != 0 {
+            if count == 0 || count % SECTOR != 0 {
                 break;
             }
         }
@@ -329,7 +340,7 @@ impl<R: ReadAt> Window<R> {
         while self.length + total < target {
             let at = self.length + total;
             let from = self.start + at as u64;
-            let sector = &mut self.buffer.as_mut_slice()[at..at + ALIGNMENT];
+            let sector = &mut self.buffer.as_mut_slice()[at..at + SECTOR];
             let count = match self.reader.read_at(from, sector) {
                 Ok(count) => count,
                 Err(_) => {
@@ -338,11 +349,11 @@ impl<R: ReadAt> Window<R> {
                         unreadable.push(from);
                     }
 
-                    ALIGNMENT
+                    SECTOR
                 }
             };
             total += count;
-            if count < ALIGNMENT {
+            if count < SECTOR {
                 break;
             }
         }
@@ -393,10 +404,7 @@ impl<R: ReadAt> Scanner<R> {
         let bytes = self.window.bytes(offset, HEADER_LENGTH)?;
         let mut lost_id = None;
         if let Ok(bytes) = <&[u8; HEADER_LENGTH]>::try_from(bytes) {
-            let intact = RecordHeader::from_bytes(bytes);
-            let is_header_damaged = intact.is_none();
-            let header = intact.or_else(|| RecordHeader::from_bytes_with_one_wrong(bytes));
-            if let Some(header) = header {
+            if let Some((header, is_header_damaged)) = RecordHeader::recover(bytes) {
                 if offset + header.length() <= self.end {
                     self.next = offset + header.length();
                     return Ok(Some(Found::Record {

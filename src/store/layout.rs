@@ -4,6 +4,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::message;
 pub use crate::win::show_path as show;
 use crate::{Error, Result, win};
 
@@ -100,9 +101,12 @@ pub fn read_format(layout: &Layout) -> Result<ProjectId> {
     let bytes = match fs::read(&path) {
         Err(error) if is_missing(&error) && layout.heads().iter().any(|head| head.exists()) => {
             return Err(if layout.unfinished_format().exists() {
-                Error::stopped(format!("만들다 중단된 기록입니다: {}", show(layout.root())))
+                Error::stopped(format!(
+                    "만들기가 끝나지 않은 기록입니다. 만들던 명령을 다시 실행하세요: {}",
+                    show(layout.root())
+                ))
             } else {
-                Error::damaged(format!("기록의 format 파일이 없습니다: {}", show(&path)))
+                message::damaged_store(layout)
             });
         }
         Err(error) if is_missing(&error) => {
@@ -113,12 +117,7 @@ pub fn read_format(layout: &Layout) -> Result<ProjectId> {
         }
         read => read.map_err(at(&path))?,
     };
-    parse_format(&bytes).unwrap_or_else(|| {
-        Err(Error::damaged(format!(
-            "기록의 format 파일이 손상되었습니다: {}",
-            show(&path)
-        )))
-    })
+    parse_format(&bytes).unwrap_or_else(|| Err(message::damaged_store(layout)))
 }
 
 fn parse_format(bytes: &[u8]) -> Option<Result<ProjectId>> {
@@ -131,9 +130,9 @@ fn parse_format(bytes: &[u8]) -> Option<Result<ProjectId>> {
     let version = lines.next()?.strip_prefix("format ")?;
     if version != FORMAT_VERSION {
         version.parse::<u64>().ok()?;
-        return Some(Err(Error::stopped(format!(
-            "기록의 형식 번호가 {version}입니다. 이 sm.exe는 {FORMAT_VERSION}번만 다룰 수 있습니다."
-        ))));
+        return Some(Err(Error::stopped(
+            "더 새로운 sm.exe로 만든 기록이라 열 수 없습니다. `sm update`로 새 버전을 받으세요.",
+        )));
     }
 
     let digits = lines.next()?.strip_prefix("project ")?;

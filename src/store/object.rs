@@ -1,10 +1,12 @@
 use std::fmt;
 
+use super::message;
+use crate::codec::chunker::MAX_CHUNK;
 use crate::codec::sha256::sha256;
 use crate::wpath::{self, WPath};
 use crate::{Error, Result};
 
-pub const CHUNK_LIMIT: u32 = 1024 * 1024;
+const CHUNK_LIMIT: u32 = MAX_CHUNK as u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub [u8; 32]);
@@ -18,22 +20,6 @@ impl Id {
 
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
-    }
-
-    pub fn from_hex(text: &str) -> Option<Self> {
-        let digits = text.as_bytes();
-        if digits.len() != 64 {
-            return None;
-        }
-
-        let mut bytes = [0; 32];
-        for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
-            let high = (pair[0] as char).to_digit(16)?;
-            let low = (pair[1] as char).to_digit(16)?;
-            *byte = (high << 4 | low) as u8;
-        }
-
-        Some(Self(bytes))
     }
 
     pub fn short(&self) -> String {
@@ -215,7 +201,7 @@ pub trait Object: Sized {
         let mut reader = Reader { rest: payload };
         Self::parse(&mut reader)
             .filter(|_| reader.rest.is_empty())
-            .ok_or_else(|| Error::damaged(format!("{} 기록의 꼴이 잘못되었습니다.", Self::NAME)))
+            .ok_or_else(message::damaged_record)
     }
 }
 
@@ -352,12 +338,12 @@ impl Encoder {
     }
 
     fn count(&mut self, count: usize) -> Result<&mut Self> {
-        let count = u32::try_from(count).map_err(|_| too_large("항목 수"))?;
+        let count = u32::try_from(count).map_err(|_| message::too_many_files())?;
         Ok(self.raw(&count.to_le_bytes()))
     }
 
     fn short(&mut self, bytes: &[u8]) -> Result<&mut Self> {
-        let length = u16::try_from(bytes.len()).map_err(|_| too_large("이름"))?;
+        let length = u16::try_from(bytes.len()).map_err(|_| message::name_too_long(bytes))?;
         Ok(self.raw(&length.to_le_bytes()).raw(bytes))
     }
 
@@ -390,14 +376,8 @@ impl Encoder {
     }
 }
 
-fn too_large(what: &str) -> Error {
-    Error::stopped(format!("{what}이(가) 너무 길어 저장할 수 없습니다."))
-}
-
 fn out_of_order(what: &str) -> Error {
-    Error::stopped(format!(
-        "{what}에 같은 이름이 두 번 있거나 순서가 어긋났습니다."
-    ))
+    message::internal(&format!("순서가 어긋난 {what}"))
 }
 
 fn is_ascending<'a>(names: impl Iterator<Item = &'a [u8]>) -> bool {
@@ -478,7 +458,8 @@ impl Object for Commit {
 
     fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = Encoder::default();
-        let parent_count = u8::try_from(self.parents.len()).map_err(|_| too_large("부모 목록"))?;
+        let parent_count = u8::try_from(self.parents.len())
+            .map_err(|_| message::internal("부모가 너무 많은 commit"))?;
         encoder.id(&self.tree).u8(parent_count);
         for parent in &self.parents {
             encoder.id(parent);
@@ -837,14 +818,5 @@ mod tests {
             };
             assert!(tree.encode().is_err(), "{names:?}");
         }
-    }
-
-    #[test]
-    fn hex_round_trips() {
-        let id = Id::of(Kind::Blob, b"x");
-        assert_eq!(Id::from_hex(&id.to_string()), Some(id));
-        assert_eq!(Id::from_hex("12"), None);
-        assert_eq!(Id::from_hex(&"g".repeat(64)), None);
-        assert_eq!(id.short().len(), 8);
     }
 }

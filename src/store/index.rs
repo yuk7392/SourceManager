@@ -7,27 +7,26 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::failpoint;
 use super::files::DataFiles;
-use super::layout::{Layout, ProjectId, remove_if_present, retry, write_at};
+use super::layout::{Layout, ProjectId, is_missing, remove_if_present, retry, write_at};
 use super::object::{Id, Kind};
 use super::record::{
     FILE_HEADER_LENGTH, Found, HEADER_LENGTH, Position, ReadAt, RecordHeader, Scanner, Window,
-    read_fully,
+    read_fully, record_length,
 };
 use crate::codec::crc32::crc32;
 use crate::{Result, win};
 
-const MAGIC: &[u8; 8] = b"SMINDX1\0";
+const MAGIC: &[u8; 8] = b"SMINDX2\0";
 const PAGE: usize = 4096;
 const ENTRY: usize = 48;
 const ENTRIES_PER_PAGE: usize = 85;
 const PAGE_COUNT_AT: usize = ENTRIES_PER_PAGE * ENTRY;
 const CHECKSUM_AT: usize = PAGE - 4;
-const HEADER_FIELDS: usize = 112;
+const HEADER_FIELDS: usize = 104;
 const SMALLEST_SEGMENT: usize = 128;
 const GROWTH: usize = 4;
 const SCAN_BLOCK: usize = 256 * 1024;
 const SURPRISING_TAIL: usize = 4096;
-const LOAD_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
@@ -48,7 +47,7 @@ impl Entry {
     }
 
     pub fn length(&self) -> u64 {
-        HEADER_LENGTH as u64 + self.stored_length as u64
+        record_length(self.stored_length)
     }
 
     fn to_bytes(self) -> [u8; ENTRY] {
@@ -268,9 +267,8 @@ impl Segment {
         let read = files
             .get(self.last.file)
             .and_then(|file| read_fully(&*file, self.last.offset, &mut bytes));
-        let header = RecordHeader::from_bytes(&bytes)
-            .or_else(|| RecordHeader::from_bytes_with_one_wrong(&bytes));
-        read.is_ok() && header.is_some_and(|header| header.id == self.last_id)
+        let header = RecordHeader::recover(&bytes);
+        read.is_ok() && header.is_some_and(|(header, _)| header.id == self.last_id)
     }
 
     fn create(
@@ -376,7 +374,7 @@ fn files_in_index_dir(layout: &Layout) -> Vec<PathBuf> {
 
 #[derive(Default)]
 struct Contents {
-    segments: Vec<Arc<Segment>>,
+    segments: Arc<Vec<Arc<Segment>>>,
     recent: HashMap<Id, Entry>,
 }
 
@@ -395,6 +393,8 @@ pub struct Index {
 }
 
 impl Index {
+    pub const LOAD_ATTEMPTS: usize = 3;
+
     pub fn assemble(
         layout: &Layout,
         project: &ProjectId,
@@ -432,7 +432,7 @@ impl Index {
             layout: layout.clone(),
             project: *project,
             contents: RwLock::new(Contents {
-                segments: chain,
+                segments: Arc::new(chain),
                 recent,
             }),
         };
@@ -442,8 +442,6 @@ impl Index {
 
         Ok((index, is_incomplete))
     }
-
-    pub const LOAD_ATTEMPTS: usize = LOAD_ATTEMPTS;
 
     fn read(&self) -> RwLockReadGuard<'_, Contents> {
         self.contents.read().unwrap_or_else(PoisonError::into_inner)
@@ -492,7 +490,7 @@ impl Index {
             .copied()
             .filter(is_inside)
             .collect();
-        for segment in &contents.segments {
+        for segment in contents.segments.iter() {
             let found = segment.entries().unwrap_or_default();
             entries.extend(found.into_iter().filter(is_inside));
         }
@@ -534,8 +532,9 @@ impl Index {
             }
         }
 
+        let segments = Arc::new(segments);
         let replaced = std::mem::replace(&mut *self.write(), Contents { segments, recent });
-        for segment in replaced.segments {
+        for segment in replaced.segments.iter() {
             segment.delete_file();
         }
 
@@ -556,7 +555,7 @@ impl Index {
                 .filter(is_published)
                 .copied()
                 .collect();
-            (contents.segments.clone(), entries)
+            (contents.segments.to_vec(), entries)
         };
         if entries.is_empty() {
             return;
@@ -583,7 +582,7 @@ impl Index {
         segments.push(Arc::new(segment));
         {
             let mut contents = self.write();
-            contents.segments = segments;
+            contents.segments = Arc::new(segments);
             contents
                 .recent
                 .retain(|_, entry| entry.position >= published);
@@ -628,7 +627,7 @@ pub fn scan_headers(
 
         let file = match files.get(number) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if is_missing(&error) => continue,
             Err(error) => return Err(files.error(number, error)),
         };
         let from = if number == start.file {

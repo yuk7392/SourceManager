@@ -6,6 +6,7 @@ use super::failpoint;
 use super::files::cut_after;
 use super::head::{Head, write_head};
 use super::layout::{Layout, acquire_lock, at, create_dir, read_format, show, write_at};
+use super::message;
 use super::record::{Position, read_fully};
 use super::writer::{begin_new, finish_new};
 use super::{JournalState, Store};
@@ -99,7 +100,7 @@ impl Mirror<'_> {
             };
             let to = self.source.data_length(number, end)?;
             if to < from {
-                return Err(too_short(self.source, number));
+                return Err(message::damaged_store(&self.source.layout));
             }
 
             ranges.push((number, from, to));
@@ -149,7 +150,7 @@ impl Mirror<'_> {
             let filled = read_fully(&*source, offset, &mut buffer[..wanted])
                 .map_err(|error| self.source.files.error(number, error))?;
             if filled < wanted {
-                return Err(too_short(self.source, number));
+                return Err(message::damaged_store(&self.source.layout));
             }
 
             if failpoint::is_due(failpoint::DATA_PARTIAL) {
@@ -180,7 +181,7 @@ impl Mirror<'_> {
             ..self.source.head
         };
         if super::content::lock(&self.target.appender).end() != head.end {
-            return Err(Error::stopped("복사를 마치지 않은 사본은 쓸 수 없습니다."));
+            return Err(message::internal("복사를 마치지 않은 사본"));
         }
 
         write_head(&self.target.layout, &self.target.project, head)?;
@@ -192,11 +193,4 @@ impl Mirror<'_> {
         self.target.index.save(head.end);
         Ok(())
     }
-}
-
-fn too_short(store: &Store, number: u32) -> Error {
-    Error::damaged(format!(
-        "기록 파일이 있어야 할 길이보다 짧습니다: {}",
-        show(&store.layout.data_file(number))
-    ))
 }

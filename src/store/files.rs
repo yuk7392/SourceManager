@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use super::failpoint;
-use super::layout::{Layout, ProjectId, at, remove_if_present, retry, show, write_at};
+use super::layout::{Layout, ProjectId, at, is_missing, remove_if_present, retry, write_at};
+use super::message;
 use super::record::{FILE_HEADER_LENGTH, FILE_LIMIT, Packed, Position, file_header};
 use crate::{Error, Result, win};
 
@@ -71,6 +72,10 @@ impl Appender {
             unflushed: Vec::new(),
             is_failed: false,
         }
+    }
+
+    pub fn project(&self) -> &ProjectId {
+        &self.project
     }
 
     pub fn end(&self) -> Position {
@@ -212,11 +217,8 @@ pub fn cut_after(layout: &Layout, end: Position) -> Result<()> {
         .map_or(0, |metadata| metadata.len());
     if length < end.offset {
         return match opened {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at(&path)(error)),
-            _ => Err(Error::damaged(format!(
-                "기록 파일이 있어야 할 길이보다 짧습니다: {}",
-                show(&path)
-            ))),
+            Err(error) if !is_missing(&error) => Err(at(&path)(error)),
+            _ => Err(message::damaged_store(layout)),
         };
     }
 

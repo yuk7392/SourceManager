@@ -8,15 +8,16 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use super::content::{lock, thread_count};
 use super::head::damaged_sheets;
 use super::index::Entry;
+use super::layout::is_missing;
 use super::object::{Id, Kind};
 use super::record::{
-    FILE_HEADER_LENGTH, Found, HEADER_LENGTH, Position, RecordHeader, Scanner, Window, file_header,
+    FILE_HEADER_LENGTH, Found, HEADER_LENGTH, Position, RecordHeader, SECTOR, Scanner, Window,
+    file_header,
 };
 use super::{JournalState, Store};
 use crate::{Result, win};
 
 const BLOCK: usize = 4 * 1024 * 1024;
-const SECTOR: u64 = 4096;
 const BATCH_BYTES: usize = 1024 * 1024;
 const BATCH_RECORDS: usize = 1024;
 
@@ -61,18 +62,10 @@ struct Job {
     stored: Vec<u8>,
 }
 
+#[derive(Default)]
 struct Batch {
     jobs: Vec<Job>,
     bytes: usize,
-}
-
-impl Batch {
-    fn new() -> Self {
-        Self {
-            jobs: Vec::new(),
-            bytes: 0,
-        }
-    }
 }
 
 struct Scan<'a> {
@@ -117,7 +110,7 @@ impl Store {
             let mut scan = Scan {
                 store: self,
                 sender,
-                batch: Batch::new(),
+                batch: Batch::default(),
                 report: CheckReport::default(),
                 total,
                 progress,
@@ -151,7 +144,7 @@ impl Store {
 
         match std::fs::metadata(self.layout.data_file(number)) {
             Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(error) if is_missing(&error) => Ok(0),
             Err(error) => Err(self.files.error(number, error)),
         }
     }
@@ -200,7 +193,7 @@ impl Scan<'_> {
         let length = self.store.data_length(number, end)?;
         let file = match open_unbuffered(&self.store.layout.data_file(number)) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if is_missing(&error) => {
                 self.lose_range(number, 0, length, None, Cause::FileMissing);
                 return Ok(());
             }
@@ -262,7 +255,7 @@ impl Scan<'_> {
                         file: number,
                         offset,
                     },
-                    length: SECTOR,
+                    length: SECTOR as u64,
                     id: None,
                     kind: None,
                     cause: Cause::Unreadable,
@@ -285,7 +278,7 @@ impl Scan<'_> {
     }
 
     fn send_batch(&mut self) {
-        let batch = std::mem::replace(&mut self.batch, Batch::new());
+        let batch = std::mem::take(&mut self.batch);
         let _ = self.sender.send(batch.jobs);
         (self.progress)(self.report.bytes.min(self.total), self.total);
     }

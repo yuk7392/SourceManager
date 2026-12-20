@@ -14,6 +14,7 @@ use super::layout::{
     Layout, ProjectId, acquire_lock, at, create_dir, format_text, read_format, remove_if_present,
     remove_tree_if_present, retry, show, write_at,
 };
+use super::message;
 use super::object::{Id, Kind, Object, Ref};
 use super::record::{Packed, Position, file_header};
 use super::{Attempt, JournalState, Store, failpoint};
@@ -57,10 +58,7 @@ impl Writer {
         let lock = acquire_lock(&layout)?;
         let store = Store::load(layout.clone(), project, true)?;
         if store.journal == JournalState::Damaged {
-            return Err(Error::damaged(format!(
-                "작업 일지(journal)가 손상되어 멈췄습니다: {}",
-                show(&layout.journal())
-            )));
+            return Err(message::damaged_journal(&layout));
         }
 
         if store.journal == JournalState::Clean {
@@ -73,7 +71,7 @@ impl Writer {
         }
 
         store.index.delete_unused_files();
-        cut_after(&layout, lock_end(&store))?;
+        cut_after(&layout, appender_end(&store))?;
         empty_dir(&layout.tmp_dir());
         Self::around(store, lock)
     }
@@ -82,7 +80,7 @@ impl Writer {
         let mut prefix = [0; 4];
         win::fill_random(&mut prefix)?;
         Ok(Self {
-            session_start: lock_end(&store),
+            session_start: appender_end(&store),
             store,
             known_intact: Mutex::default(),
             tmp_prefix: u32::from_le_bytes(prefix),
@@ -115,8 +113,7 @@ impl Writer {
             return Ok(id);
         }
 
-        let packed = Packed::new(kind, id, payload)
-            .ok_or_else(|| Error::stopped("한 번에 저장할 수 있는 크기(4GB)를 넘었습니다."))?;
+        let packed = Packed::new(kind, id, payload).ok_or_else(message::too_many_files)?;
         let mut appender = lock(&self.store.appender);
         if !self.is_stored_in_this_session(&id) {
             let position = appender.append(&packed)?;
@@ -153,10 +150,7 @@ impl Writer {
     fn flushed_end_with(&self, op: &Id) -> Result<Position> {
         let is_op = matches!(self.store.index.find(op), Ok(Some(entry)) if entry.kind == Kind::Op);
         if !is_op {
-            return Err(Error::stopped(format!(
-                "저장하지 않은 작업 기록은 공개할 수 없습니다: {}",
-                op.short()
-            )));
+            return Err(message::internal("저장하지 않은 작업 기록"));
         }
 
         let mut appender = lock(&self.store.appender);
@@ -170,10 +164,7 @@ impl Writer {
             end: self.flushed_end_with(op)?,
         };
         if journal.is_finished(&self.store.head) {
-            return Err(Error::stopped(format!(
-                "이미 공개한 작업 기록으로는 작업 일지를 쓸 수 없습니다: {}",
-                op.short()
-            )));
+            return Err(message::internal("이미 공개한 작업 기록"));
         }
 
         let temporary = self.new_tmp_path();
@@ -229,7 +220,7 @@ impl Writer {
     }
 }
 
-fn lock_end(store: &Store) -> Position {
+fn appender_end(store: &Store) -> Position {
     lock(&store.appender).end()
 }
 
@@ -237,8 +228,8 @@ fn empty_dir(dir: &Path) {
     for item in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = item.path();
         let _ = match item.file_type() {
-            Ok(kind) if kind.is_dir() => remove_tree_if_present(&path),
-            _ => remove_if_present(&path),
+            Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
+            _ => win::delete_path(&path),
         };
     }
 }
@@ -265,7 +256,7 @@ pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
     let holds_data = first_head.exists() || second_head.exists() || layout.data_dir().exists();
     if holds_data && !layout.unfinished_format().exists() {
         return Err(Error::damaged(format!(
-            "format 파일만 없는 기록이 있어 새로 만들지 않았습니다: {}",
+            "손상된 기록이 이미 있어 새로 만들지 않았습니다: {}",
             show(layout.root())
         )));
     }

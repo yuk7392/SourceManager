@@ -5,12 +5,12 @@ mod files;
 mod head;
 mod index;
 mod layout;
+mod message;
 mod mirror;
 mod object;
 mod record;
 mod writer;
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +30,11 @@ pub use writer::Writer;
 use content::lock;
 use files::{Appender, DataFiles};
 use head::JournalFile;
-use index::{Entry, Index, load_segments};
-use layout::{Layout, is_lock_held, read_format};
+use index::{Index, load_segments};
+use layout::{Layout, is_lock_held, is_missing, read_format};
 use record::{HEADER_LENGTH, RecordHeader, read_fully};
 
-use crate::{Error, Result};
+use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalState {
@@ -58,7 +58,7 @@ pub struct Store {
 
 enum Attempt {
     Read(Kind, Vec<u8>),
-    Damaged(Entry),
+    Damaged,
     Absent,
 }
 
@@ -86,17 +86,8 @@ impl Store {
                 continue;
             }
 
-            return Ok(Self {
-                appender: Mutex::new(Appender::new(&layout, &project, end)),
-                layout,
-                project,
-                head,
-                journal,
-                files,
-                index,
-                rebuilding: Mutex::new(()),
-                is_rebuilt: AtomicBool::new(false),
-            });
+            let appender = Appender::new(&layout, &project, end);
+            return Ok(Self::around(layout, files, index, appender, head, journal));
         }
     }
 
@@ -109,17 +100,30 @@ impl Store {
         let files = DataFiles::new(&layout);
         let segments = load_segments(&layout, &project);
         let (index, _) = Index::assemble(&layout, &project, &files, segments, head.end, end)?;
-        Ok(Self {
-            appender: Mutex::new(Appender::new(&layout, &project, end)),
+        let appender = Appender::new(&layout, &project, end);
+        let journal = JournalState::Clean;
+        Ok(Self::around(layout, files, index, appender, head, journal))
+    }
+
+    fn around(
+        layout: Layout,
+        files: DataFiles,
+        index: Index,
+        appender: Appender,
+        head: Head,
+        journal: JournalState,
+    ) -> Self {
+        Self {
             layout,
-            project,
+            project: *appender.project(),
             head,
-            journal: JournalState::Clean,
+            journal,
             files,
             index,
+            appender: Mutex::new(appender),
             rebuilding: Mutex::new(()),
             is_rebuilt: AtomicBool::new(false),
-        })
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -168,14 +172,13 @@ impl Store {
     ) -> Result<()> {
         match content.kind {
             RefKind::Blob => {
-                let length =
-                    u32::try_from(content.size).map_err(|_| damaged_object(&content.id))?;
+                let length = u32::try_from(content.size).map_err(|_| message::damaged_record())?;
                 sink(&self.read_chunk(&content.id, length)?)
             }
             RefKind::Chunks => {
                 let list: ChunkList = self.read(&content.id)?;
                 if list.size != content.size {
-                    return Err(damaged_object(&content.id));
+                    return Err(message::damaged_record());
                 }
 
                 content::deliver_in_order(&list, |id, length| self.read_chunk(id, length), sink)
@@ -198,7 +201,7 @@ impl Store {
         if bytes.len() == length as usize {
             Ok(bytes)
         } else {
-            Err(damaged_object(id))
+            Err(message::damaged_record())
         }
     }
 
@@ -207,21 +210,8 @@ impl Store {
             let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
             match self.try_read(id)? {
                 Attempt::Read(found, payload) if found == kind => return Ok(payload),
-                Attempt::Read(..) => return Err(damaged_object(id)),
-                Attempt::Damaged(entry) => {
-                    return Err(Error::damaged(format!(
-                        "기록이 손상되었습니다: {} (data/{:06}.dat의 {}번째 바이트)",
-                        id.short(),
-                        entry.position.file,
-                        entry.position.offset
-                    )));
-                }
-                Attempt::Absent if was_rebuilt => {
-                    return Err(Error::damaged(format!(
-                        "기록에 있어야 할 내용이 없습니다: {}",
-                        id.short()
-                    )));
-                }
+                Attempt::Read(..) | Attempt::Damaged => return Err(message::damaged_record()),
+                Attempt::Absent if was_rebuilt => return Err(message::damaged_record()),
                 Attempt::Absent => self.rebuild_index()?,
             }
         }
@@ -235,7 +225,7 @@ impl Store {
         lock(&self.appender).write_out_before(position)?;
         let file = match self.files.get(position.file) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Attempt::Absent),
+            Err(error) if is_missing(&error) => return Ok(Attempt::Absent),
             Err(error) => return Err(self.files.error(position.file, error)),
         };
 
@@ -245,13 +235,13 @@ impl Store {
         let Some((header, stored)) = bytes[..filled].split_first_chunk::<HEADER_LENGTH>() else {
             return Ok(Attempt::Absent);
         };
-        let header = RecordHeader::from_bytes(header)
-            .or_else(|| RecordHeader::from_bytes_with_one_wrong(header));
-        match header {
-            Some(header) if header.id == *id && header.stored_length == entry.stored_length => {
+        match RecordHeader::recover(header) {
+            Some((header, _))
+                if header.id == *id && header.stored_length == entry.stored_length =>
+            {
                 Ok(match header.unpack(stored) {
                     Some(payload) => Attempt::Read(header.kind, payload),
-                    None => Attempt::Damaged(entry),
+                    None => Attempt::Damaged,
                 })
             }
             _ => Ok(Attempt::Absent),
@@ -271,10 +261,6 @@ impl Store {
         self.is_rebuilt.store(true, Ordering::Release);
         Ok(())
     }
-}
-
-fn damaged_object(id: &Id) -> Error {
-    Error::damaged(format!("기록의 내용이 서로 맞지 않습니다: {}", id.short()))
 }
 
 fn read_status(
