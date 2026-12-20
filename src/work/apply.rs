@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -264,16 +265,29 @@ impl<'a> Held<'a> {
         is_wanted: impl Fn(&Item) -> bool,
         work: impl Fn(&Item) -> Result<()> + Sync,
     ) -> Result<()> {
-        let wanted: Vec<&Item> = self.items.iter().filter(|item| is_wanted(item)).collect();
+        let mut by_dir: HashMap<Option<WPath>, Vec<&Item>> = HashMap::new();
+        for item in self.items.iter().filter(|item| is_wanted(item)) {
+            by_dir
+                .entry(item.step.path.parent())
+                .or_default()
+                .push(item);
+        }
+
+        let mut dirs: Vec<Vec<&Item>> = by_dir.into_values().collect();
+        dirs.sort_by_key(|items| Reverse(items.len()));
         let has_failed = AtomicBool::new(false);
-        parallel_map(&wanted, |item| {
-            if has_failed.load(Ordering::Relaxed) {
-                return Ok(());
+        parallel_map(&dirs, |items| {
+            for item in items {
+                if has_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let done = work(item);
+                has_failed.fetch_or(done.is_err(), Ordering::Relaxed);
+                done?;
             }
 
-            let done = work(item);
-            has_failed.fetch_or(done.is_err(), Ordering::Relaxed);
-            done
+            Ok(())
         })
         .into_iter()
         .collect()
@@ -467,13 +481,16 @@ impl<'a> Held<'a> {
             .filter_map(|item| Some((item, item.step.before_value()?)))
             .collect();
         self.write_new_files(&lost, source, new_tmp_path)?;
-        parallel_map(&lost, |(item, _)| {
-            self.place_new(item)?;
-            hit(failpoint::RESTORING);
-            Ok(())
-        })
-        .into_iter()
-        .collect()
+        self.for_each(
+            |item| {
+                item.stage.load(Ordering::Relaxed) == REMOVED && item.step.before_value().is_some()
+            },
+            |item| {
+                self.place_new(item)?;
+                hit(failpoint::RESTORING);
+                Ok(())
+            },
+        )
     }
 
     pub fn into_results(self) -> Vec<(WPath, Option<WorkFile>)> {
