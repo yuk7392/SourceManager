@@ -2127,6 +2127,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_checked_file_cannot_be_written_before_it_is_in_place() {
+        let folder = Folder::new();
+        let path = folder.0.join("new.tmp");
+        fs::write(&path, b"checked").unwrap();
+        let asset = Asset {
+            url: String::new(),
+            size: 7,
+            digest: sha256(&[b"checked"]),
+        };
+        let open_to_write = || OpenOptions::new().write(true).open(&path);
+        let checked = verify(&asset, &path).unwrap();
+        let refused = open_to_write().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(checked);
+        open_to_write().unwrap();
+    }
+
     #[cfg(feature = "failpoints")]
     #[test]
     fn a_new_program_is_flushed_before_it_takes_the_place() {
