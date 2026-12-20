@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use super::Repo;
 use super::transaction::{Plan, steps_to};
@@ -22,7 +23,7 @@ impl Repo {
     pub fn ignore<S: AsRef<str>>(&self, patterns: &[S]) -> Result<IgnoreOutcome> {
         let patterns: Vec<String> = patterns
             .iter()
-            .map(|pattern| tidy(pattern.as_ref()))
+            .map(|pattern| self.rule_of(pattern.as_ref()))
             .collect::<Result<_>>()?;
         if patterns.is_empty() {
             return Err(Error::new(
@@ -111,6 +112,42 @@ impl Repo {
         })?;
         Ok(outcome)
     }
+
+    fn rule_of(&self, typed: &str) -> Result<String> {
+        let pattern = tidy(typed)?;
+        if !is_path(typed) {
+            return Ok(pattern);
+        }
+
+        let path = self.path(Path::new(typed))?;
+        if path.is_root() {
+            return Err(Error::new(
+                ErrorKind::Usage,
+                format!("프로젝트 폴더 전체는 제외할 수 없습니다: {typed}"),
+            ));
+        }
+
+        let end = if typed.ends_with(['/', '\\']) {
+            "/"
+        } else {
+            ""
+        };
+        Ok(format!("/{}{end}", as_literal(&path)))
+    }
+}
+
+fn is_path(typed: &str) -> bool {
+    let first = typed.split(['/', '\\']).next().unwrap_or_default();
+    let has_drive = matches!(first.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    matches!(first, "." | "..") || has_drive || typed.starts_with(r"\\")
+}
+
+fn as_literal(path: &WPath) -> String {
+    let text = path.to_string();
+    let solid = text.trim_end_matches(' ');
+    let spaces = text.len() - solid.len();
+    let escaped = solid.replace('[', r"\[").replace(']', r"\]");
+    escaped + &r"\ ".repeat(spaces)
 }
 
 fn append_lines(mut content: Vec<u8>, lines: &[String]) -> Vec<u8> {
@@ -153,10 +190,6 @@ fn tidy(typed: &str) -> Result<String> {
         });
     }
 
-    if let Some(inside) = pattern.strip_prefix("./") {
-        pattern = format!("/{}", inside.trim_start_matches('/'));
-    }
-
     if pattern.starts_with('#') {
         pattern.insert(0, '\\');
     }
@@ -172,12 +205,31 @@ mod tests {
     fn typed_windows_paths_become_patterns() {
         let tidied = |typed: &str| tidy(typed).ok();
         assert_eq!(tidied("*.log").unwrap(), "*.log");
-        assert_eq!(tidied(r".\models\a.bin").unwrap(), "/models/a.bin");
         assert_eq!(tidied(r"build\").unwrap(), "build/");
         assert_eq!(tidied(r"a\[1\].txt").unwrap(), r"a\[1\].txt");
         assert_eq!(tidied("#1.txt").unwrap(), r"\#1.txt");
         assert_eq!(tidied(" "), None);
         assert_eq!(tidied("a\nb"), None);
+    }
+
+    #[test]
+    fn typed_paths_are_told_from_patterns() {
+        for path in [".", "..", r".\a", "./a", r"..\a", "c:", r"C:\a", r"\\pc\a"] {
+            assert!(is_path(path), "{path}");
+        }
+
+        for pattern in [
+            ".env", "..a/b", "a/./b", "/a", r"\a", "*.log", "[a]:b", "é:",
+        ] {
+            assert!(!is_path(pattern), "{pattern}");
+        }
+
+        let path = WPath::from_bytes("a [b]/#c  ".into()).unwrap();
+        assert_eq!(as_literal(&path), r"a \[b\]/#c\ \ ");
+        let mut rules = IgnoreSet::new();
+        rules.push_file(b"", format!("/{}", as_literal(&path)).as_bytes());
+        assert!(rules.is_ignored(path.as_bytes(), false));
+        assert!(!rules.is_ignored(b"a [b]/#c", false));
     }
 
     #[test]

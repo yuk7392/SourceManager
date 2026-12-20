@@ -846,11 +846,6 @@ fn a_project_is_found_from_inside_and_through_a_junction() {
     assert!(Repo::open(&place.beside("outside")).is_err());
 }
 
-fn plain(path: &std::path::Path) -> String {
-    let text = path.to_str().unwrap();
-    text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
-}
-
 #[test]
 fn texts_in_different_encodings_are_not_joined() {
     let body = "1\n2\n3\n4\n5\n6\n7\n8\n";
@@ -884,4 +879,84 @@ fn texts_in_different_encodings_are_not_joined() {
             "{index}"
         );
     }
+}
+
+fn ignore_from(place: &Place, dir: &str, typed: &str) -> sourcemanager::Result<Vec<String>> {
+    let repo = Repo::open(&place.path(dir)).unwrap();
+    repo.ignore(&[typed]).map(|outcome| outcome.added)
+}
+
+#[test]
+fn typed_paths_are_ignored_from_where_they_are_typed() {
+    let place = Place::new("repo-ignore-paths");
+    for name in [
+        "sub/build/o",
+        "build/o",
+        "sub/[x]/!a",
+        "sub/x/a",
+        "#b",
+        "sub/c.log",
+    ] {
+        place.write(name, "1");
+    }
+
+    let absolute = format!(r"{}\SUB\build\", plain(&place.root));
+    let cases = [
+        ("sub", r".\build\", "/sub/build/"),
+        ("sub", "./build", "/sub/build"),
+        ("sub", r"..\build\", "/build/"),
+        ("sub", r"..\sub\..\#b", "/#b"),
+        ("sub", r".\[x]\!a", r"/sub/\[x\]/!a"),
+        ("sub", r".\*.log", "/sub/*.log"),
+        ("", r".\build\", "/build/"),
+        ("sub", &absolute, "/SUB/build/"),
+        ("sub", "*.log", "*.log"),
+        ("sub", "/build/", "/build/"),
+        ("sub", r"build\", "build/"),
+    ];
+    for (dir, typed, rule) in cases {
+        assert_eq!(ignore_from(&place, dir, typed).unwrap(), [rule], "{typed}");
+        place.repo().undo(false).unwrap();
+    }
+
+    let rules = [
+        (r".\[x]\!a", "+sub/[x]/!a"),
+        (r"..\#b", "+#b"),
+        (r".\build\", "+sub/build/o"),
+    ];
+    for (typed, hidden) in rules {
+        let before = place.status();
+        assert!(before.contains(&hidden.to_owned()), "{before:?}");
+        ignore_from(&place, "sub", typed).unwrap();
+        let mut expected = before.clone();
+        expected.retain(|change| change != hidden);
+        expected.push("+.smignore".to_owned());
+        expected.sort();
+        let mut status = place.status();
+        status.sort();
+        assert_eq!(status, expected, "{typed}");
+        place.repo().undo(false).unwrap();
+    }
+
+    let before = place.picture();
+    let outside = plain(&place.beside("other"));
+    for typed in [
+        ".",
+        r".\",
+        "..",
+        r"..\sub\..",
+        r"..\..\other",
+        "Q:\\x",
+        &outside,
+    ] {
+        let refused = ignore_from(&place, "sub", typed);
+        let is_the_folder_here = matches!(typed, "." | r".\");
+        assert_eq!(refused.is_ok(), is_the_folder_here, "{typed} {refused:?}");
+        if is_the_folder_here {
+            assert_eq!(refused.unwrap()[0].trim_end_matches('/'), "/sub");
+            place.repo().undo(false).unwrap();
+        }
+    }
+
+    assert_same(&place.picture(), &before, "refused");
 }
