@@ -1,8 +1,9 @@
+use super::resolve::StartedMerge;
 use super::transaction::save_news;
 use super::undo::first_interrupted;
 use super::{Change, Reading, Repo, head_commit, theirs_tree, tree_of};
 use crate::Result;
-use crate::store::{Id, JournalState, Merge, Timestamp};
+use crate::store::{Id, JournalState, Timestamp};
 use crate::work::{Listing, Survey, Unreadable};
 use crate::wpath::WPath;
 
@@ -12,6 +13,7 @@ pub struct ConflictStatus {
     pub is_resolved: bool,
     pub is_deleted_by_us: bool,
     pub is_deleted_by_them: bool,
+    pub has_marks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub struct MergeStatus {
     pub branch: String,
     pub commit: Id,
     pub conflicts: Vec<ConflictStatus>,
+    pub undo_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +61,7 @@ impl Repo {
             changes: unsaved_changes(&survey.listing),
             links: survey.links,
             unreadable: survey.unreadable,
-            merge: reading.state.merge.as_ref().map(describe_merge),
+            merge: describe_merge(&reading)?,
             interrupted: describe_interrupted(&reading),
             is_another_command_running,
         })
@@ -84,8 +87,13 @@ pub fn unsaved_changes(listing: &Listing) -> Vec<Change> {
         .collect()
 }
 
-fn describe_merge(merge: &Merge) -> MergeStatus {
-    MergeStatus {
+fn describe_merge(reading: &Reading) -> Result<Option<MergeStatus>> {
+    let Some(merge) = &reading.state.merge else {
+        return Ok(None);
+    };
+    let started = StartedMerge::find(&reading.store, reading.op_id, &reading.op)?;
+    Ok(Some(MergeStatus {
+        undo_count: started.undo_count,
         branch: merge.branch.clone(),
         commit: merge.commit,
         conflicts: merge
@@ -96,9 +104,10 @@ fn describe_merge(merge: &Merge) -> MergeStatus {
                 is_resolved: conflict.is_resolved,
                 is_deleted_by_us: conflict.ours.is_none(),
                 is_deleted_by_them: conflict.theirs.is_none(),
+                has_marks: started.has_marks(conflict),
             })
             .collect(),
-    }
+    }))
 }
 
 fn describe_interrupted(reading: &Reading) -> Option<Interrupted> {

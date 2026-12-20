@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::branch::refuse_during_merge;
+use super::branch::refuse_to_leave_merge;
 use super::commit::refuse_large_files;
 use super::transaction::{Plan, steps_to};
 use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
@@ -41,7 +41,7 @@ impl Repo {
             )));
         }
 
-        refuse_during_merge(&state, "브랜치를 옮길")?;
+        refuse_to_leave_merge(&transaction, "브랜치를 옮길")?;
         let target_commit_tree = tree_of(store, target.commit)?;
         let target_tree = if target.shelf.is_none() {
             target_commit_tree

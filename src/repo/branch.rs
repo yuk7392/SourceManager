@@ -1,6 +1,7 @@
 use super::history::ancestors;
 use super::names::{check_branch_name, find_commit, is_same};
-use super::transaction::Plan;
+use super::resolve::StartedMerge;
+use super::transaction::{Plan, Transaction};
 use super::{Repo, find_branch, head_commit, no_such_branch, tree_of};
 use crate::store::{Branch, Commit, Id, State, Store};
 use crate::work::diff_trees;
@@ -115,7 +116,7 @@ impl Repo {
     pub fn switch_to_new(&self, name: &str) -> Result<()> {
         let transaction = self.begin()?;
         let mut state = transaction.state().clone();
-        refuse_during_merge(&state, "브랜치를 옮길")?;
+        refuse_to_leave_merge(&transaction, "브랜치를 옮길")?;
         check_branch_name(&state, name)?;
         let commit = head_commit(&state)?;
         add_branch(&mut state, name, commit);
@@ -148,7 +149,24 @@ pub fn refuse_during_merge(state: &State, doing: &str) -> Result<()> {
 
     Err(Error::stopped(format!(
         "병합하는 중에는 {doing} 수 없습니다.\n\
-         병합을 끝내려면 `sm commit -m \"설명\"`, 그만두려면 `sm undo`를 실행하세요."
+         병합을 끝내거나 그만두는 방법은 `sm status`에 나옵니다."
+    )))
+}
+
+pub fn refuse_to_leave_merge(transaction: &Transaction, doing: &str) -> Result<()> {
+    if transaction.state().merge.is_none() {
+        return Ok(());
+    }
+
+    let (head_id, head) = transaction.head_op();
+    let started = StartedMerge::find(transaction.writer(), head_id, head)?;
+    let times = match started.undo_count {
+        1 => String::new(),
+        count => format!("{count}번 "),
+    };
+    Err(Error::stopped(format!(
+        "병합하는 중에는 {doing} 수 없습니다.\n\
+         병합을 끝내려면 `sm commit -m \"설명\"`, 그만두려면 `sm undo`를 {times}실행하세요."
     )))
 }
 

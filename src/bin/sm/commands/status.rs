@@ -27,13 +27,13 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     if arguments.has(JSON.name) {
         screen.json(&describe(&status));
     } else {
-        show(screen, &repo, &status)?;
+        show(screen, &repo, &status);
     }
 
     Ok(Ending::Finished)
 }
 
-fn show(screen: &mut Screen, repo: &Repo, status: &Status) -> Result<()> {
+fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
     let branch = screen.paint(Style::Strong, &status.branch);
     let note = if status.head.is_none() {
         "  (아직 commit이 없습니다)"
@@ -65,7 +65,7 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) -> Result<()> {
             words::list_changes(screen, repo, &others, usize::MAX);
         }
 
-        conflicts::guide(screen, repo, merge)?;
+        conflicts::guide(screen, repo, merge);
     } else {
         show_changes(screen, repo, status);
     }
@@ -83,7 +83,6 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) -> Result<()> {
     }
 
     words::say_links(screen, repo, &status.links);
-    Ok(())
 }
 
 fn show_changes(screen: &mut Screen, repo: &Repo, status: &Status) {
@@ -192,6 +191,7 @@ fn describe_merge(merge: &MergeStatus) -> Json {
                 "is_deleted_by_them",
                 Json::Bool(conflict.is_deleted_by_them),
             ),
+            ("has_marks", Json::Bool(conflict.has_marks)),
         ])
     };
     Json::Object(vec![

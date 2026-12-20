@@ -1,0 +1,123 @@
+mod cli_support;
+
+use cli_support::{Project, has};
+
+fn unmarked(name: &str) -> Project {
+    let project = Project::new(name);
+    project.write("ours-gone.txt", "1\n");
+    project.write("picture.bin", [0, 1]);
+    project.write("theirs-gone.txt", "1\n");
+    project.ok(&["commit", "-m", "first"]);
+    project.ok(&["switch", "-c", "side"]);
+    project.write("ours-gone.txt", "side\n");
+    project.write("picture.bin", [0, 2]);
+    project.delete("theirs-gone.txt");
+    project.ok(&["commit", "-m", "side"]);
+    project.ok(&["switch", "main"]);
+    project.delete("ours-gone.txt");
+    project.write("picture.bin", [0, 3]);
+    project.write("theirs-gone.txt", "main\n");
+    project.ok(&["commit", "-m", "main"]);
+    project
+}
+
+#[test]
+fn a_conflict_without_marks_is_not_settled_by_accident() {
+    let project = unmarked("cli-unmarked");
+    let said = project.run(&["merge", "side"]);
+    assert_eq!((said.code, said.err.as_str()), (1, ""), "{said:?}");
+    let guide = [
+        "ours-gone.txt  (지금 브랜치에서는 지운 파일. side의 내용을 넣어 두었습니다)",
+        "theirs-gone.txt  (side 쪽에서는 지운 파일. 지금 브랜치의 내용을 넣어 두었습니다)",
+        "picture.bin  (줄 단위로 합칠 수 없는 파일. 지금 브랜치의 내용을 넣어 두었습니다)",
+        "sm resolve ours-gone.txt --ours     지운 상태로 둠\n",
+        "sm resolve ours-gone.txt --theirs   side의 내용\n",
+    ];
+    has(&said.out, &guide);
+    assert!(!said.out.contains("<<<<<<<"), "{}", said.out);
+    has(&project.ok(&["status"]), &guide);
+    has(
+        &project.ok(&["status", "--json"]),
+        &["\"is_deleted_by_them\":false,\"has_marks\":false}"],
+    );
+
+    let before = project.picture();
+    for typed in [
+        ["resolve", "."].as_slice(),
+        &["resolve", "picture.bin"],
+        &["resolve", "ours-gone.txt"],
+        &["resolve", "theirs-gone.txt"],
+    ] {
+        let said = project.stopped(typed);
+        has(&said, &["바뀐 것은 없습니다", "--ours", "--theirs"]);
+        assert!(project.picture() == before, "{typed:?}");
+    }
+
+    project.write("picture.bin", [0, 4]);
+    project.undoes_and_redoes(&["resolve", "picture.bin"]);
+    project.delete("theirs-gone.txt");
+    project.undoes_and_redoes(&["resolve", "theirs-gone.txt"]);
+    project.undoes_and_redoes(&["resolve", "ours-gone.txt", "--ours"]);
+    assert!(!project.exists("ours-gone.txt"));
+    project.ok(&["resolve", "."]);
+    project.ok(&["commit", "-m", "합침"]);
+    assert!(project.status().is_empty());
+}
+
+#[test]
+fn the_choice_stays_open_after_undo_and_other_commands() {
+    let project = unmarked("cli-unmarked-later");
+    assert_eq!(project.run(&["merge", "side"]).code, 1);
+    project.ok(&["undo"]);
+    project.ok(&["redo"]);
+    project.ok(&["branch", "other"]);
+    has(
+        &project.stopped(&["resolve", "picture.bin"]),
+        &["picture.bin", "sm resolve picture.bin --ours"],
+    );
+    has(
+        &project.stopped(&["switch", "other"]),
+        &["병합하는 중", "`sm undo`를 2번 실행"],
+    );
+    has(
+        &project.stopped(&["switch", "-c", "another"]),
+        &["`sm undo`를 2번 실행"],
+    );
+    project.ok(&["undo"]);
+    project.ok(&["resolve", "picture.bin", "--ours"]);
+    project.ok(&["undo"]);
+    has(
+        &project.stopped(&["switch", "-c", "other"]),
+        &["그만두려면 `sm undo`를 실행"],
+    );
+}
+
+#[test]
+fn marked_and_unmarked_conflicts_are_explained_together() {
+    let project = unmarked("cli-mixed-conflicts");
+    project.write("a.txt", "main\n");
+    project.ok(&["commit", "-m", "main text"]);
+    project.ok(&["switch", "side"]);
+    project.write("a.txt", "side\n");
+    project.ok(&["commit", "-m", "side text"]);
+    project.ok(&["switch", "main"]);
+    let said = project.run(&["merge", "side"]);
+    has(
+        &said.out,
+        &[
+            "  충돌     a.txt\n",
+            "<<<<<<< 줄부터",
+            "sm resolve a.txt\n",
+            "sm resolve ours-gone.txt --theirs",
+            "  4. 모두 해결하면 저장합니다.",
+        ],
+    );
+    has(
+        &project.ok(&["status", "--json"]),
+        &["\"is_deleted_by_them\":false,\"has_marks\":true}"],
+    );
+    project.ok(&["resolve", "a.txt", "--ours"]);
+    let said = project.stopped(&["resolve", "."]);
+    has(&said, &["picture.bin", "sm resolve <파일> --ours"]);
+    assert!(!said.contains("a.txt"), "{said}");
+}

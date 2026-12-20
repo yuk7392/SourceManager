@@ -1,4 +1,3 @@
-use sourcemanager::Result;
 use sourcemanager::repo::{ConflictStatus, MergeStatus, Repo};
 
 use crate::screen::{Screen, Style};
@@ -23,66 +22,119 @@ pub fn list(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
         let word = screen.paint(style, &words::pad(word, 7));
         let path = repo.show_path(&conflict.path);
         let path = screen.clean(&path);
-        let deleted = if conflict.is_deleted_by_us {
-            "  (지금 브랜치에서는 지운 파일)".to_owned()
-        } else if conflict.is_deleted_by_them {
-            format!("  ({} 쪽에서는 지운 파일)", merge.branch)
-        } else {
-            String::new()
-        };
-        screen.line(format!("  {word}  {path}{deleted}"));
+        let note = describe(conflict, &merge.branch);
+        screen.line(format!("  {word}  {path}{note}"));
     }
 }
 
-pub fn guide(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) -> Result<()> {
-    match merge.conflicts.iter().find(is_open) {
-        Some(conflict) => {
-            let path = repo.show_path(&conflict.path);
-            explain_steps(screen, &path, &merge.branch);
-        }
-        None => {
-            screen.blank();
-            screen.line("모두 해결했습니다. 이제 저장하면 병합이 끝납니다.");
-            screen.hints(&[("병합을 끝내려면", "sm commit -m \"설명\"")]);
-        }
-    }
-
-    say_how_to_give_up(screen, repo)
-}
-
-fn explain_steps(screen: &mut Screen, path: &str, branch: &str) {
-    screen.blank();
-    screen.line("이렇게 끝냅니다.");
-    screen.line("  1. 충돌한 파일을 열어 <<<<<<< 줄부터 >>>>>>> 줄까지를 맞는 내용으로 고칩니다.");
-    screen.line("  2. 다 고친 파일을 알립니다.");
-    let resolve = format!("sm resolve {path}");
-    let command = |screen: &mut Screen, text: &str, note: &str| {
-        let text = screen.paint(Style::Place, text);
-        screen.line(format!("       {text}{note}"));
+fn describe(conflict: &ConflictStatus, branch: &str) -> String {
+    let reason = if conflict.is_deleted_by_us {
+        "지금 브랜치에서는 지운 파일".to_owned()
+    } else if conflict.is_deleted_by_them {
+        format!("{branch} 쪽에서는 지운 파일")
+    } else if conflict.has_marks || conflict.is_resolved {
+        return String::new();
+    } else {
+        "줄 단위로 합칠 수 없는 파일".to_owned()
     };
-    command(screen, &resolve, "");
-    screen.line("     고치는 대신 한쪽 내용을 통째로 쓸 수도 있습니다.");
-    command(
-        screen,
-        &format!("{resolve} --ours"),
-        "     지금 브랜치의 내용",
-    );
-    command(
-        screen,
-        &format!("{resolve} --theirs"),
-        &format!("   {branch}의 내용"),
-    );
-    screen.line("  3. 모두 해결하면 저장합니다.");
-    command(screen, "sm commit -m \"설명\"", "");
+    if conflict.is_resolved {
+        return format!("  ({reason})");
+    }
+
+    let placed = if conflict.is_deleted_by_us {
+        branch
+    } else {
+        "지금 브랜치"
+    };
+    format!("  ({reason}. {placed}의 내용을 넣어 두었습니다)")
 }
 
-fn say_how_to_give_up(screen: &mut Screen, repo: &Repo) -> Result<()> {
-    let commands = repo.undo_list(usize::MAX)?;
-    let since_merge = commands.iter().position(|entry| entry.command == "merge");
-    let label = match since_merge {
-        None | Some(0) => "병합을 그만두려면".to_owned(),
-        Some(later) => format!("병합을 그만두려면 ({}번 실행)", later + 1),
+pub fn guide(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
+    let mut open = merge.conflicts.iter().filter(is_open);
+    let marked = open.clone().find(|conflict| conflict.has_marks);
+    let unmarked = open.find(|conflict| !conflict.has_marks);
+    if marked.is_none() && unmarked.is_none() {
+        screen.blank();
+        screen.line("모두 해결했습니다. 이제 저장하면 병합이 끝납니다.");
+        screen.hints(&[("병합을 끝내려면", "sm commit -m \"설명\"")]);
+    } else {
+        explain_steps(screen, repo, &merge.branch, marked, unmarked);
+    }
+
+    let label = match merge.undo_count {
+        1 => "병합을 그만두려면".to_owned(),
+        count => format!("병합을 그만두려면 ({count}번 실행)"),
     };
     screen.hints(&[(&label, "sm undo")]);
-    Ok(())
+}
+
+fn show_command(screen: &mut Screen, command: &str, note: &str) {
+    let command = screen.paint(Style::Place, command);
+    screen.line(format!("       {command}{note}"));
+}
+
+fn show_sides(screen: &mut Screen, resolve: &str, conflict: &ConflictStatus, branch: &str) {
+    const DELETED: &str = "지운 상태로 둠";
+    let ours = if conflict.is_deleted_by_us {
+        DELETED
+    } else {
+        "지금 브랜치의 내용"
+    };
+    let theirs = if conflict.is_deleted_by_them {
+        DELETED.to_owned()
+    } else {
+        format!("{branch}의 내용")
+    };
+    show_command(
+        screen,
+        &format!("{resolve} --ours"),
+        &format!("     {ours}"),
+    );
+    show_command(
+        screen,
+        &format!("{resolve} --theirs"),
+        &format!("   {theirs}"),
+    );
+}
+
+fn explain_steps(
+    screen: &mut Screen,
+    repo: &Repo,
+    branch: &str,
+    marked: Option<&ConflictStatus>,
+    unmarked: Option<&ConflictStatus>,
+) {
+    let resolve = |conflict: &ConflictStatus| {
+        let path = repo.show_path(&conflict.path);
+        format!("sm resolve {path}")
+    };
+    let mut step = 1;
+    screen.blank();
+    screen.line("이렇게 끝냅니다.");
+    if let Some(conflict) = marked {
+        screen.line(
+            "  1. 충돌한 파일을 열어 <<<<<<< 줄부터 >>>>>>> 줄까지를 맞는 내용으로 고칩니다.",
+        );
+        screen.line("  2. 다 고친 파일을 알립니다.");
+        show_command(screen, &resolve(conflict), "");
+        screen.line("     고치는 대신 한쪽 내용을 통째로 쓸 수도 있습니다.");
+        show_sides(screen, &resolve(conflict), conflict, branch);
+        step = 3;
+    }
+
+    if let Some(conflict) = unmarked {
+        let which = if marked.is_some() {
+            "충돌 표시가 없는 파일은 "
+        } else {
+            ""
+        };
+        screen.line(format!("  {step}. {which}어느 쪽 내용을 쓸지 고릅니다."));
+        show_sides(screen, &resolve(conflict), conflict, branch);
+        screen.line("     직접 고치거나 지웠으면 그렇게 했다고 알립니다.");
+        show_command(screen, &resolve(conflict), "");
+        step += 1;
+    }
+
+    screen.line(format!("  {step}. 모두 해결하면 저장합니다."));
+    show_command(screen, "sm commit -m \"설명\"", "");
 }

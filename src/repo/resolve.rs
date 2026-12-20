@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::Repo;
 use super::restore::summarize;
 use super::selection::Selection;
-use super::transaction::{Plan, refuse_unreadable};
-use crate::store::{FileValue, Ref};
+use super::transaction::{Plan, Tops, Transaction, refuse_unreadable};
+use crate::store::{Conflict, FileValue, Id, Merge, Op, OpKind, Ref, Store, compute_ref};
 use crate::text::decode::{Encoding, detect};
 use crate::text::merge::conflict_marker_lines;
-use crate::work::{Folder, Step, WorkFile, read_whole};
+use crate::work::{Step, WorkFile, read_whole};
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
 
@@ -22,6 +22,52 @@ pub enum Resolution {
 pub struct ResolveOutcome {
     pub resolved: Vec<WPath>,
     pub unresolved: Vec<WPath>,
+}
+
+pub struct StartedMerge {
+    pub undo_count: usize,
+    placed: HashMap<WPath, Option<Ref>>,
+}
+
+impl StartedMerge {
+    pub fn find(store: &Store, head_id: Id, head: &Op) -> Result<Self> {
+        let mut next = Tops::after(head_id, head).undo;
+        let mut undo_count = 0;
+        while !next.is_none() {
+            let mut op: Op = store.read(&next)?;
+            undo_count += 1;
+            next = op.below;
+            while op.kind != OpKind::Normal {
+                op = store.read(&op.target)?;
+            }
+
+            if op.command != "merge" {
+                continue;
+            }
+
+            let content = |value: FileValue| value.content;
+            return Ok(Self {
+                undo_count,
+                placed: op
+                    .file_changes()
+                    .map(|change| (change.path.clone(), change.after.map(content)))
+                    .collect(),
+            });
+        }
+
+        Err(Error::damaged(
+            "기록에서 병합을 시작한 명령을 찾을 수 없습니다.",
+        ))
+    }
+
+    fn placed(&self, conflict: &Conflict) -> Option<Ref> {
+        let placed = self.placed.get(&conflict.path);
+        placed.copied().unwrap_or(conflict.ours)
+    }
+
+    pub fn has_marks(&self, conflict: &Conflict) -> bool {
+        self.placed(conflict) != conflict.ours.or(conflict.theirs)
+    }
 }
 
 impl Repo {
@@ -66,7 +112,7 @@ impl Repo {
         let mut steps = Vec::new();
         match resolution {
             Resolution::AsIs => {
-                refuse_marked_files(transaction.folder(), &chosen_paths)?;
+                refuse_unsettled(&transaction, merge, &chosen)?;
             }
             Resolution::Ours | Resolution::Theirs => {
                 for (&index, file) in chosen.iter().zip(files) {
@@ -130,10 +176,16 @@ fn step_to(path: &WPath, before: Option<WorkFile>, wanted: Option<Ref>) -> Optio
     })
 }
 
-fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
-    let mut list = String::new();
+fn refuse_unsettled(transaction: &Transaction, merge: &Merge, chosen: &[usize]) -> Result<()> {
+    let folder = transaction.folder();
+    let (head_id, head) = transaction.head_op();
+    let started = StartedMerge::find(transaction.writer(), head_id, head)?;
+    let mut marked = String::new();
+    let mut untouched = Vec::new();
     let mut unreadable = Vec::new();
-    for path in paths {
+    for &index in chosen {
+        let conflict = &merge.conflicts[index];
+        let path = &conflict.path;
         let content = match read_whole(folder, path) {
             Ok(Some(content)) => content,
             Ok(None) => continue,
@@ -142,6 +194,12 @@ fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
                 continue;
             }
         };
+        let needs_choice = !conflict.is_resolved && !started.has_marks(conflict);
+        if needs_choice && started.placed(conflict) == Some(compute_ref(&mut content.as_slice())?) {
+            untouched.push(path);
+            continue;
+        }
+
         if detect(&content) == Encoding::Binary {
             continue;
         }
@@ -151,7 +209,7 @@ fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
             .map(usize::to_string)
             .collect();
         if !lines.is_empty() {
-            list.push_str(&format!(
+            marked.push_str(&format!(
                 "\n  {}: {}번째 줄",
                 folder.show(path),
                 lines.join(", ")
@@ -160,12 +218,27 @@ fn refuse_marked_files(folder: &Folder, paths: &[WPath]) -> Result<()> {
     }
 
     refuse_unreadable(folder, &unreadable)?;
-    if list.is_empty() {
+    if !marked.is_empty() {
+        return Err(Error::stopped(format!(
+            "충돌 표시가 남아 있어 해결됨으로 표시하지 않았습니다.{marked}\n\
+             표시 줄을 지우고 내용을 정한 뒤 다시 실행하세요."
+        )));
+    }
+
+    if untouched.is_empty() {
         return Ok(());
     }
 
+    let file = match untouched.as_slice() {
+        [only] => folder.show(only),
+        _ => "<파일>".to_owned(),
+    };
     Err(Error::stopped(format!(
-        "충돌 표시가 남아 있어 해결됨으로 표시하지 않았습니다.{list}\n\
-         표시 줄을 지우고 내용을 정한 뒤 다시 실행하세요."
+        "어느 쪽 내용을 쓸지 정하지 않은 파일이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n\
+         지금 브랜치의 내용을 쓰려면: sm resolve {file} --ours\n\
+         {}의 내용을 쓰려면: sm resolve {file} --theirs\n\
+         직접 고치거나 지운 뒤에 알리려면: sm resolve {file}",
+        folder.list(untouched),
+        merge.branch
     )))
 }

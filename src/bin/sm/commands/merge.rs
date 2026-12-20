@@ -53,7 +53,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
             screen.blank();
             if let Some(merge) = repo.status()?.merge {
                 conflicts::list(screen, &repo, &merge);
-                conflicts::guide(screen, &repo, &merge)?;
+                conflicts::guide(screen, &repo, &merge);
             }
 
             say_kept_changes(screen, &repo, &name)?;
