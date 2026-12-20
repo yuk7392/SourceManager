@@ -3,6 +3,7 @@ pub mod error;
 pub mod repo;
 pub mod store;
 pub mod text;
+pub mod update;
 pub mod win;
 pub mod work;
 pub mod wpath;
