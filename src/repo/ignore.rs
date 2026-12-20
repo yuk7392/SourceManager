@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
 use super::Repo;
@@ -114,7 +115,11 @@ impl Repo {
     }
 
     fn rule_of(&self, typed: &str) -> Result<String> {
-        let pattern = tidy(typed)?;
+        let pattern = if self.is_name_with_brackets(typed) {
+            tidy(&escape_brackets(&typed.replace('\\', "/")))?
+        } else {
+            tidy(typed)?
+        };
         if !is_path(typed) {
             return Ok(pattern);
         }
@@ -134,6 +139,18 @@ impl Repo {
         };
         Ok(format!("/{}{end}", as_literal(&path)))
     }
+
+    fn is_name_with_brackets(&self, typed: &str) -> bool {
+        let is_there = |dir: &Path| {
+            let place = dir.join(typed.trim_start_matches(['/', '\\']));
+            fs::symlink_metadata(place).is_ok()
+        };
+        typed.contains(['[', ']']) && (is_there(&self.start) || is_there(&self.root))
+    }
+}
+
+fn escape_brackets(text: &str) -> String {
+    text.replace('[', r"\[").replace(']', r"\]")
 }
 
 fn is_path(typed: &str) -> bool {
@@ -146,8 +163,7 @@ fn as_literal(path: &WPath) -> String {
     let text = path.to_string();
     let solid = text.trim_end_matches(' ');
     let spaces = text.len() - solid.len();
-    let escaped = solid.replace('[', r"\[").replace(']', r"\]");
-    escaped + &r"\ ".repeat(spaces)
+    escape_brackets(solid) + &r"\ ".repeat(spaces)
 }
 
 fn append_lines(mut content: Vec<u8>, lines: &[String]) -> Vec<u8> {

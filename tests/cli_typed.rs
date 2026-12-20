@@ -86,3 +86,24 @@ fn shown_commands_name_exactly_what_was_typed() {
         &["sm diff HEAD -- \"내 문서.txt\"\n"],
     );
 }
+
+#[test]
+fn ignore_takes_names_as_they_are_typed() {
+    let project = Project::with_commit("cli-ignore-typed");
+    project.write("build dir/x.o", "1\n");
+    project.write("sub/build dir.txt", "1\n");
+    project.write("보고서[1].txt", "1\n");
+    project.write("보고서1.txt", "1\n");
+    project.write("sub/[초안].txt", "1\n");
+    project.ok(&["ignore", "build dir\"", "보고서[1].txt", "sub\\[초안].txt"]);
+    assert_eq!(
+        project.read(".smignore"),
+        "build dir/\n보고서\\[1\\].txt\nsub/\\[초안\\].txt\n"
+    );
+    assert_eq!(
+        project.status(),
+        ["+.smignore", "+sub/build dir.txt", "+보고서1.txt"]
+    );
+    project.ok(&["ignore", "보고서[0-9].txt"]);
+    assert_eq!(project.status(), ["+.smignore", "+sub/build dir.txt"]);
+}

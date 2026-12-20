@@ -131,6 +131,18 @@ impl Arguments {
         self.words.iter().map(|word| as_text(word)).collect()
     }
 
+    pub fn patterns(&self) -> Result<Vec<String>> {
+        let as_pattern = |mut word: String| {
+            if word.ends_with('"') {
+                word.pop();
+                word.push('\\');
+            }
+
+            word
+        };
+        Ok(self.words()?.into_iter().map(as_pattern).collect())
+    }
+
     pub fn word_paths(&self) -> Vec<PathBuf> {
         self.words.iter().map(|word| as_path(word)).collect()
     }

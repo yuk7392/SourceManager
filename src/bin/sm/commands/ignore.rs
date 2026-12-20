@@ -26,7 +26,7 @@ pub const COMMAND: Command = Command {
 
 fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let repo = open_repo()?;
-    let outcome = repo.ignore(&arguments.words()?)?;
+    let outcome = repo.ignore(&arguments.patterns()?)?;
     if !outcome.added.is_empty() {
         screen.line(".smignore에 제외 규칙을 더했습니다.");
         for pattern in &outcome.added {
