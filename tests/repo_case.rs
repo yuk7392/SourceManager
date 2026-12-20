@@ -3,7 +3,7 @@ mod repo_support;
 use std::fs;
 
 use repo_support::*;
-use sourcemanager::repo::Repo;
+use sourcemanager::repo::{CommitOptions, Repo};
 use sourcemanager::wpath::WPath;
 
 fn rename(place: &Place, from: &str, to: &str) {
@@ -227,4 +227,28 @@ fn undo_brings_back_a_removed_file_beside_its_other_spelling() {
     place.repo().redo(false).unwrap();
     assert!(place.exists("A") && !place.exists("a"));
     assert_eq!(place.read("A"), "mine");
+}
+
+#[test]
+fn saving_one_file_of_a_renamed_folder_tells_to_save_the_folder() {
+    let place = Place::new("case-partly");
+    place.write("my src/a", "1");
+    place.write("my src/b", "1");
+    place.commit("1");
+    rename(&place, "my src", "My Src");
+    place.write("My Src/a", "2");
+    let save = |path: &str| {
+        place.repo().commit(&CommitOptions {
+            message: "2".into(),
+            paths: vec![wpath(path)],
+            ..CommitOptions::default()
+        })
+    };
+    let refused = save("My Src/a").unwrap_err().message;
+    assert!(
+        refused.contains("sm commit -m \"설명\" \"my src\""),
+        "{refused}"
+    );
+    save("my src").unwrap();
+    assert!(place.status().is_empty());
 }

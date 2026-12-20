@@ -301,9 +301,12 @@ fn refuse_names_differing_in_case<'a>(
     let mut seen = HashSet::new();
     for name in names {
         if !seen.insert(wpath::fold(name)) {
+            let path = join(dir, name)?;
             return Err(Error::stopped(format!(
-                "대소문자만 다른 이름이 함께 있어 저장할 수 없습니다: {}",
-                join(dir, name)?
+                "대소문자만 다른 이름이 함께 있어 저장할 수 없습니다: {path}\n\
+                 폴더 이름의 대소문자만 바꿨으면 그 폴더째로 저장하세요.\n  \
+                 sm commit -m \"설명\" {}",
+                path.shown_from(&WPath::root())
             )));
         }
     }
