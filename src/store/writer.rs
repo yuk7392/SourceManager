@@ -273,7 +273,7 @@ pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
     write_new(&layout.unfinished_format(), format_text(project).as_bytes())?;
     create_dir(&layout.data_dir())?;
     create_dir(&layout.index_dir())?;
-    write_new(&layout.data_file(0), &file_header(0, project))?;
+    write_new(&layout.data_file(0), &file_header(0, 0, project))?;
     Ok(lock)
 }
 

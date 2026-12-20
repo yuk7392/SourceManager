@@ -7,12 +7,12 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use super::content::{lock, thread_count};
 use super::head::damaged_sheets;
-use super::index::Entry;
+use super::index::{Entry, Index};
 use super::layout::is_missing;
 use super::object::{Id, Kind};
 use super::record::{
     FILE_HEADER_LENGTH, Found, HEADER_LENGTH, Position, RecordHeader, SECTOR, Scanner, Window,
-    file_header,
+    previous_length_in,
 };
 use super::{JournalState, Store};
 use crate::{Result, win};
@@ -25,6 +25,7 @@ const BATCH_RECORDS: usize = 1024;
 pub enum Cause {
     FileMissing,
     FileHeader,
+    FileLength,
     RecordHeader,
     Content,
     Unreadable,
@@ -52,6 +53,31 @@ pub struct CheckReport {
 impl CheckReport {
     pub fn is_intact(&self) -> bool {
         self.damages.is_empty() && self.damaged_heads.is_empty() && !self.is_journal_damaged
+    }
+}
+
+struct Extent {
+    number: u32,
+    actual: Option<u64>,
+    recorded: Option<u64>,
+    length: u64,
+    is_last: bool,
+}
+
+impl Extent {
+    fn mismatch(&self) -> Option<(u64, u64)> {
+        let (actual, recorded) = (self.actual?, self.recorded?);
+        let is_wrong = !self.is_last && actual != recorded;
+        is_wrong.then(|| (actual.min(recorded), actual.abs_diff(recorded)))
+    }
+
+    fn is_unknown_surplus(&self, offset: u64, index: &Index) -> bool {
+        !self.is_last
+            && self.recorded.is_some_and(|recorded| offset >= recorded)
+            && self.actual.is_some_and(|actual| offset < actual)
+            && index
+                .entries_between(self.number, offset, u64::MAX)
+                .is_empty()
     }
 }
 
@@ -84,10 +110,10 @@ impl Store {
             appender.write_out()?;
             appender.end()
         };
-        let mut total = 0;
-        for number in 0..=end.file {
-            total += self.data_length(number, end)?;
-        }
+        let extents = (0..=end.file)
+            .map(|number| self.extent(number, end))
+            .collect::<Result<Vec<_>>>()?;
+        let total = extents.iter().map(|extent| extent.length).sum();
 
         let threads = thread_count();
         let (sender, receiver) = sync_channel::<Vec<Job>>(threads);
@@ -115,8 +141,8 @@ impl Store {
                 total,
                 progress,
             };
-            for number in 0..=end.file {
-                scan.file(number, end)?;
+            for extent in &extents {
+                scan.file(extent)?;
             }
 
             scan.send_batch();
@@ -137,16 +163,31 @@ impl Store {
         Ok(report)
     }
 
-    pub(super) fn data_length(&self, number: u32, end: Position) -> Result<u64> {
-        if number == end.file {
-            return Ok(end.offset);
-        }
-
-        match std::fs::metadata(self.layout.data_file(number)) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if is_missing(&error) => Ok(0),
-            Err(error) => Err(self.files.error(number, error)),
-        }
+    fn extent(&self, number: u32, end: Position) -> Result<Extent> {
+        let is_last = number == end.file;
+        let actual = self.files.length(number)?;
+        let recorded = if is_last {
+            Some(end.offset)
+        } else {
+            self.files.recorded_length(number)?
+        };
+        let present = actual.unwrap_or(0);
+        let length = match recorded {
+            Some(recorded) if is_last => recorded,
+            Some(recorded) => recorded.max(present),
+            None => self
+                .index
+                .entries_between(number, present, u64::MAX)
+                .last()
+                .map_or(present, |entry| entry.position.offset + entry.length()),
+        };
+        Ok(Extent {
+            number,
+            actual,
+            recorded,
+            length,
+            is_last,
+        })
     }
 
     fn find_surviving_copies(&self, damages: &mut [Damage]) {
@@ -189,8 +230,8 @@ fn open_unbuffered(path: &std::path::Path) -> io::Result<File> {
 }
 
 impl Scan<'_> {
-    fn file(&mut self, number: u32, end: Position) -> Result<()> {
-        let length = self.store.data_length(number, end)?;
+    fn file(&mut self, extent: &Extent) -> Result<()> {
+        let Extent { number, length, .. } = *extent;
         let file = match open_unbuffered(&self.store.layout.data_file(number)) {
             Ok(file) => file,
             Err(error) if is_missing(&error) => {
@@ -200,10 +241,24 @@ impl Scan<'_> {
             Err(error) => return Err(self.store.files.error(number, error)),
         };
 
+        if let Some((offset, length)) = extent.mismatch() {
+            self.report.damages.push(Damage {
+                position: Position {
+                    file: number,
+                    offset,
+                },
+                length,
+                id: None,
+                kind: None,
+                cause: Cause::FileLength,
+                is_lost: false,
+            });
+        }
+
         let io_error = |error| self.store.files.error(number, error);
         let mut window = Window::tolerating_bad_sectors(file, BLOCK);
-        let expected = file_header(number, &self.store.project);
-        if window.bytes(0, FILE_HEADER_LENGTH).map_err(io_error)? != expected {
+        let header = window.bytes(0, FILE_HEADER_LENGTH).map_err(io_error)?;
+        if previous_length_in(header, number, &self.store.project).is_none() {
             self.report.damages.push(Damage {
                 position: Position {
                     file: number,
@@ -242,6 +297,10 @@ impl Scan<'_> {
                 }
                 Found::Gap { offset, length, id } => {
                     self.report.bytes += length;
+                    if extent.is_unknown_surplus(offset, &self.store.index) {
+                        continue;
+                    }
+
                     self.lose_range(number, offset, length, id, Cause::RecordHeader);
                 }
             }

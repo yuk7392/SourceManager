@@ -7,7 +7,10 @@ use std::sync::{Arc, PoisonError, RwLock};
 use super::failpoint;
 use super::layout::{Layout, ProjectId, at, is_missing, remove_if_present, retry, write_at};
 use super::message;
-use super::record::{FILE_HEADER_LENGTH, FILE_LIMIT, Packed, Position, file_header};
+use super::record::{
+    FILE_HEADER_LENGTH, FILE_LIMIT, Packed, Position, file_header, is_unreadable_media,
+    previous_length_in, read_fully,
+};
 use crate::{Error, Result, win};
 
 const LANES: usize = 8;
@@ -15,13 +18,15 @@ const BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
 pub struct DataFiles {
     layout: Layout,
+    project: ProjectId,
     opened: RwLock<HashMap<(u32, usize), Arc<File>>>,
 }
 
 impl DataFiles {
-    pub fn new(layout: &Layout) -> Self {
+    pub fn new(layout: &Layout, project: &ProjectId) -> Self {
         Self {
             layout: layout.clone(),
+            project: *project,
             opened: RwLock::default(),
         }
     }
@@ -42,6 +47,51 @@ impl DataFiles {
         let file = Arc::new(File::open(self.layout.data_file(number))?);
         let mut opened = self.opened.write().unwrap_or_else(PoisonError::into_inner);
         Ok(opened.entry(key).or_insert(file).clone())
+    }
+
+    pub fn length(&self, number: u32) -> Result<Option<u64>> {
+        match self.get(number).and_then(|file| file.metadata()) {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(error) if is_missing(&error) => Ok(None),
+            Err(error) => Err(self.error(number, error)),
+        }
+    }
+
+    pub fn previous_length(&self, number: u32) -> Result<Option<u32>> {
+        let mut header = [0; FILE_HEADER_LENGTH];
+        let read = self
+            .get(number)
+            .and_then(|file| read_fully(&*file, 0, &mut header));
+        match read {
+            Ok(_) => Ok(previous_length_in(&header, number, &self.project)),
+            Err(error) if is_missing(&error) || is_unreadable_media(&error) => Ok(None),
+            Err(error) => Err(self.error(number, error)),
+        }
+    }
+
+    pub fn recorded_length(&self, number: u32) -> Result<Option<u64>> {
+        Ok(self.previous_length(number + 1)?.map(u64::from))
+    }
+
+    pub fn whole_lengths(&self, end: Position) -> Result<Vec<u64>> {
+        let mut lengths: Vec<u64> = Vec::new();
+        for number in 0..=end.file {
+            let previous = lengths.last().copied().unwrap_or(0);
+            let recorded = self.previous_length(number)?.map(u64::from);
+            let actual = self.length(number)?.unwrap_or(0);
+            let length = if number == end.file {
+                end.offset
+            } else {
+                actual
+            };
+            if recorded != Some(previous) || actual < length {
+                return Err(message::damaged_store(&self.layout));
+            }
+
+            lengths.push(length);
+        }
+
+        Ok(lengths)
     }
 
     pub fn error(&self, number: u32, error: io::Error) -> Error {
@@ -120,8 +170,9 @@ impl Appender {
     fn start_next_file(&mut self) -> Result<()> {
         self.write_out()?;
         let number = self.end.file + 1;
+        let previous_length = self.end.offset as u32;
         self.buffer
-            .extend_from_slice(&file_header(number, &self.project));
+            .extend_from_slice(&file_header(number, previous_length, &self.project));
         self.end = Position {
             file: number,
             ..Position::START

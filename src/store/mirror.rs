@@ -23,6 +23,7 @@ pub struct Mirror<'a> {
 
 impl Store {
     pub fn mirror_to(&self, target_root: &Path) -> Result<Mirror<'_>> {
+        self.files.whole_lengths(self.head.end)?;
         let layout = Layout::new(target_root)?;
         if layout.format().exists() {
             self.reopen_mirror(layout)
@@ -91,6 +92,7 @@ impl Mirror<'_> {
     pub fn copy(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<u64> {
         let start = self.target.head.end;
         let end = self.source.head.end;
+        let lengths = self.source.files.whole_lengths(end)?;
         let mut ranges = Vec::new();
         for number in start.file..=end.file {
             let from = if number == start.file {
@@ -98,7 +100,7 @@ impl Mirror<'_> {
             } else {
                 0
             };
-            let to = self.source.data_length(number, end)?;
+            let to = lengths[number as usize];
             if to < from {
                 return Err(message::damaged_store(&self.source.layout));
             }

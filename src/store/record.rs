@@ -6,11 +6,13 @@ use super::layout::ProjectId;
 use super::object::{Id, Kind};
 use crate::codec::crc32::crc32;
 use crate::codec::deflate::{compress, decompress};
+use crate::win;
 
 pub const HEADER_LENGTH: usize = 52;
 pub const FILE_HEADER_LENGTH: usize = 32;
 pub const FILE_LIMIT: u64 = 1 << 30;
 pub const SECTOR: usize = 4096;
+pub const LARGEST_STORED: usize = u32::MAX as usize - FILE_HEADER_LENGTH - HEADER_LENGTH;
 
 const MAGIC: &[u8; 4] = b"SMR1";
 const FILE_MAGIC: &[u8; 8] = b"SMDATA1\0";
@@ -157,15 +159,20 @@ impl<'a> Packed<'a> {
     pub fn new(kind: Kind, id: Id, payload: &'a [u8]) -> Option<Self> {
         let raw_length = u32::try_from(payload.len()).ok()?;
         let compressed = Some(compress(payload)).filter(|bytes| bytes.len() < payload.len());
-        let (codec, stored_length) = match &compressed {
-            Some(bytes) => (Codec::Deflate, bytes.len() as u32),
-            None => (Codec::Plain, raw_length),
-        };
+        let stored = compressed.as_deref().unwrap_or(payload);
+        if stored.len() > LARGEST_STORED {
+            return None;
+        }
+
         Some(Self {
             header: RecordHeader {
                 kind,
-                codec,
-                stored_length,
+                codec: if compressed.is_some() {
+                    Codec::Deflate
+                } else {
+                    Codec::Plain
+                },
+                stored_length: stored.len() as u32,
                 raw_length,
                 id,
             },
@@ -179,12 +186,28 @@ impl<'a> Packed<'a> {
     }
 }
 
-pub fn file_header(number: u32, project: &ProjectId) -> [u8; FILE_HEADER_LENGTH] {
+pub fn file_header(
+    number: u32,
+    previous_length: u32,
+    project: &ProjectId,
+) -> [u8; FILE_HEADER_LENGTH] {
     let mut bytes = [0; FILE_HEADER_LENGTH];
     bytes[..8].copy_from_slice(FILE_MAGIC);
     bytes[8..12].copy_from_slice(&number.to_le_bytes());
+    bytes[12..16].copy_from_slice(&previous_length.to_le_bytes());
     bytes[16..].copy_from_slice(project);
     bytes
+}
+
+pub fn previous_length_in(header: &[u8], number: u32, project: &ProjectId) -> Option<u32> {
+    let previous_length = u32::from_le_bytes(header.get(12..16)?.try_into().ok()?);
+    let is_right = header == file_header(number, previous_length, project)
+        && (number > 0 || previous_length == 0);
+    is_right.then_some(previous_length)
+}
+
+pub fn is_unreadable_media(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(win::is_unreadable_media)
 }
 
 pub trait ReadAt {
@@ -403,19 +426,19 @@ impl<R: ReadAt> Scanner<R> {
 
         let bytes = self.window.bytes(offset, HEADER_LENGTH)?;
         let mut lost_id = None;
-        if let Ok(bytes) = <&[u8; HEADER_LENGTH]>::try_from(bytes) {
-            if let Some((header, is_header_damaged)) = RecordHeader::recover(bytes) {
-                if offset + header.length() <= self.end {
-                    self.next = offset + header.length();
-                    return Ok(Some(Found::Record {
-                        offset,
-                        header,
-                        is_header_damaged,
-                    }));
-                }
-
-                lost_id = Some(header.id);
+        if let Ok(bytes) = <&[u8; HEADER_LENGTH]>::try_from(bytes)
+            && let Some((header, is_header_damaged)) = RecordHeader::recover(bytes)
+        {
+            if offset + header.length() <= self.end {
+                self.next = offset + header.length();
+                return Ok(Some(Found::Record {
+                    offset,
+                    header,
+                    is_header_damaged,
+                }));
             }
+
+            lost_id = Some(header.id);
         }
 
         self.next = self.find_header(offset + 1)?;
@@ -525,9 +548,16 @@ mod tests {
         assert_eq!(bytes[48..], crc32(&bytes[..48]).to_le_bytes());
         assert_eq!(RecordHeader::from_bytes(&bytes), Some(header));
 
-        let file = file_header(3, &[9; 16]);
-        assert_eq!(&file[..16], b"SMDATA1\0\x03\0\0\0\0\0\0\0");
+        let file = file_header(3, 0x0506, &[9; 16]);
+        assert_eq!(&file[..16], b"SMDATA1\0\x03\0\0\0\x06\x05\0\0");
         assert_eq!(file[16..], [9; 16]);
+        assert_eq!(previous_length_in(&file, 3, &[9; 16]), Some(0x0506));
+        assert_eq!(previous_length_in(&file, 2, &[9; 16]), None);
+        assert_eq!(previous_length_in(&file[..20], 3, &[9; 16]), None);
+        assert_eq!(
+            previous_length_in(&file_header(0, 1, &[9; 16]), 0, &[9; 16]),
+            None
+        );
     }
 
     #[test]

@@ -78,7 +78,7 @@ impl Store {
                 JournalState::Interrupted(journal) => journal.end.max(head.end),
                 _ => head.end,
             };
-            let files = DataFiles::new(&layout);
+            let files = DataFiles::new(&layout, &project);
             let (index, is_incomplete) =
                 Index::assemble(&layout, &project, &files, segments, head.end, end)?;
             if is_incomplete && attempt < Index::LOAD_ATTEMPTS {
@@ -97,7 +97,7 @@ impl Store {
         head: Head,
         end: Position,
     ) -> Result<Self> {
-        let files = DataFiles::new(&layout);
+        let files = DataFiles::new(&layout, &project);
         let segments = load_segments(&layout, &project);
         let (index, _) = Index::assemble(&layout, &project, &files, segments, head.end, end)?;
         let appender = Appender::new(&layout, &project, end);
@@ -386,10 +386,13 @@ mod tests {
         let file_count = store.layout.data_numbers().unwrap().len();
         assert!(file_count > 10, "{file_count}");
         assert_eq!(store.head().end.file as usize, file_count - 1);
+        let mut previous = 0;
         for number in store.layout.data_numbers().unwrap() {
             let bytes = fs::read(store.layout.data_file(number)).unwrap();
             assert!(bytes.len() <= 8192);
-            assert_eq!(bytes[..32], record::file_header(number, store.project()));
+            let header = record::file_header(number, previous, store.project());
+            assert_eq!(bytes[..32], header);
+            previous = bytes.len() as u32;
         }
 
         assert_holds_texts(&store, &stored);
@@ -412,6 +415,89 @@ mod tests {
         assert!(report.damages.iter().all(|damage| {
             damage.cause == Cause::FileMissing && damage.position.file == 3 && damage.is_lost
         }));
+    }
+
+    fn lost_ids(report: &CheckReport) -> Vec<Id> {
+        let lost = report.damages.iter().filter(|damage| damage.is_lost);
+        let mut ids: Vec<Id> = lost.filter_map(|damage| damage.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn a_shortened_file_in_the_middle_is_noticed_everywhere() {
+        let temp = TempDir::new("short-middle");
+        let stored = create_with_texts(&temp.root(), 8192);
+        let store = Store::open(&temp.root()).unwrap();
+        let path = store.layout.data_file(3);
+        let pristine = fs::read(&path).unwrap();
+        let entries = store.index.entries_between(3, 0, u64::MAX);
+        let boundary = entries[2].position.offset as usize;
+        drop(store);
+
+        for length in [pristine.len() - 1, boundary, boundary + 20, 32, 5, 0] {
+            fs::write(&path, &pristine[..length]).unwrap();
+            let mut expected: Vec<Id> = entries
+                .iter()
+                .filter(|entry| entry.position.offset + entry.length() > length as u64)
+                .map(|entry| entry.id)
+                .collect();
+            expected.sort_unstable();
+
+            let store = Store::open(&temp.root()).unwrap();
+            let report = store.check(&mut |_, _| {}).unwrap();
+            assert_eq!(lost_ids(&report), expected, "{length}");
+            let lost = stored.iter().find(|stored| stored.id == expected[0]);
+            assert!(store.read_file_to_vec(lost.unwrap()).is_err());
+            let report = store.check(&mut |_, _| {}).unwrap();
+            assert_eq!(lost_ids(&report), expected, "{length}");
+            for (reference, text) in stored.iter().zip(texts()) {
+                if expected.binary_search(&reference.id).is_err() {
+                    assert_eq!(store.read_file_to_vec(reference).unwrap(), text);
+                }
+            }
+
+            let copy = temp.0.join("copy");
+            let refused = store.mirror_to(&copy).err().unwrap();
+            assert_eq!(refused.kind, crate::ErrorKind::Damaged);
+            assert!(!copy.exists());
+        }
+
+        let saved = temp.0.join("index");
+        fs::rename(temp.root().join("index"), &saved).unwrap();
+        fs::write(&path, &pristine[..boundary]).unwrap();
+        let report = Store::open(&temp.root()).unwrap().check(&mut |_, _| {});
+        assert!(report.unwrap().damages.iter().any(|damage| damage.is_lost));
+
+        fs::write(&path, &pristine).unwrap();
+        assert_holds_texts(&Store::open(&temp.root()).unwrap(), &stored);
+        fs::write(&path, [&pristine[..], b"surplus"].concat()).unwrap();
+        let store = Store::open(&temp.root()).unwrap();
+        let report = store.check(&mut |_, _| {}).unwrap();
+        assert_eq!(report.damages.len(), 1, "{report:?}");
+        assert_eq!(report.damages[0].cause, Cause::FileLength);
+        assert!(!report.damages[0].is_lost);
+        assert!(store.mirror_to(&temp.0.join("copy")).is_err());
+    }
+
+    #[test]
+    fn a_shortened_file_in_a_mirror_is_noticed() {
+        let temp = TempDir::new("short-mirror");
+        create_with_texts(&temp.root(), 8192);
+        let source = Store::open(&temp.root()).unwrap();
+        let copy = temp.0.join("copy");
+        let mut mirror = source.mirror_to(&copy).unwrap();
+        mirror.copy(&mut |_, _| {}).unwrap();
+        mirror.publish().unwrap();
+
+        let path = copy.join("data/000002.dat");
+        let entries = source.index.entries_between(2, 0, u64::MAX);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(entries[1].position.offset).unwrap();
+        drop(file);
+        let mirror = source.mirror_to(&copy).unwrap();
+        let report = mirror.check(&mut |_, _| {}).unwrap();
+        assert_eq!(lost_ids(&report).len(), entries.len() - 1);
     }
 
     #[test]

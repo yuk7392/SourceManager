@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -262,13 +262,24 @@ impl Segment {
         Ok(entries)
     }
 
-    fn matches_data(&self, files: &DataFiles) -> bool {
+    fn matches_data(&self, files: &DataFiles, published: Position) -> bool {
         let mut bytes = [0; HEADER_LENGTH];
         let read = files
             .get(self.last.file)
             .and_then(|file| read_fully(&*file, self.last.offset, &mut bytes));
-        let header = RecordHeader::recover(&bytes);
-        read.is_ok() && header.is_some_and(|(header, _)| header.id == self.last_id)
+        match read {
+            Ok(HEADER_LENGTH) => {
+                RecordHeader::recover(&bytes).is_some_and(|(header, _)| header.id == self.last_id)
+            }
+            Ok(_) => self.ends_in_lost_data(files, published),
+            Err(error) => is_missing(&error) && self.ends_in_lost_data(files, published),
+        }
+    }
+
+    fn ends_in_lost_data(&self, files: &DataFiles, published: Position) -> bool {
+        let recorded = files.recorded_length(self.last.file);
+        self.last.file < published.file
+            && matches!(recorded, Ok(Some(length)) if length > self.last.offset)
     }
 
     fn create(
@@ -417,7 +428,7 @@ impl Index {
                 .map(|(index, _)| index);
             let Some(index) = longest else { break };
             let segment = available.swap_remove(index);
-            if segment.matches_data(files) {
+            if segment.matches_data(files, published) {
                 chain.push(Arc::new(segment));
             }
         }
@@ -480,19 +491,22 @@ impl Index {
     }
 
     pub fn entries_between(&self, file: u32, from: u64, to: u64) -> Vec<Entry> {
-        let contents = self.read();
-        let is_inside = |entry: &Entry| {
+        self.entries_where(|entry| {
             entry.position.file == file && (from..to).contains(&entry.position.offset)
-        };
+        })
+    }
+
+    fn entries_where(&self, is_wanted: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let contents = self.read();
         let mut entries: Vec<Entry> = contents
             .recent
             .values()
             .copied()
-            .filter(is_inside)
+            .filter(&is_wanted)
             .collect();
         for segment in contents.segments.iter() {
             let found = segment.entries().unwrap_or_default();
-            entries.extend(found.into_iter().filter(is_inside));
+            entries.extend(found.into_iter().filter(&is_wanted));
         }
 
         entries.sort_by_key(|entry| entry.position);
@@ -503,13 +517,28 @@ impl Index {
     pub fn rebuild(&self, files: &DataFiles, published: Position, end: Position) -> Result<()> {
         let mut old_entries = Vec::new();
         let mut recent = HashMap::new();
-        scan_headers(files, Position::START, end, |entry| {
+        let missing_from = scan_headers(files, Position::START, end, |entry| {
             if entry.position < published {
                 old_entries.push(entry);
             } else {
                 recent.insert(entry.id, entry);
             }
         })?;
+        if !missing_from.is_empty() {
+            let is_missing = |entry: &Entry| {
+                missing_from.iter().any(|missing| {
+                    entry.position.file == missing.file
+                        && entry.position.offset + entry.length() > missing.offset
+                })
+            };
+            let present: HashSet<Id> = old_entries.iter().map(|entry| entry.id).collect();
+            let lost = self
+                .entries_where(is_missing)
+                .into_iter()
+                .filter(|entry| !present.contains(&entry.id) && !recent.contains_key(&entry.id));
+            old_entries.extend(lost);
+        }
+
         newest_first_without_duplicates(&mut old_entries);
 
         let mut segments = Vec::new();
@@ -619,37 +648,44 @@ pub fn scan_headers(
     start: Position,
     end: Position,
     mut visit: impl FnMut(Entry),
-) -> Result<()> {
+) -> Result<Vec<Position>> {
+    let mut missing_from = Vec::new();
     for number in start.file..=end.file {
         if start >= end {
             break;
         }
 
-        let file = match files.get(number) {
-            Ok(file) => file,
-            Err(error) if is_missing(&error) => continue,
-            Err(error) => return Err(files.error(number, error)),
+        let length = files.length(number)?;
+        let expected = if number == end.file {
+            Some(end.offset)
+        } else {
+            files.recorded_length(number)?
         };
+        if length.is_none_or(|length| Some(length) < expected) {
+            missing_from.push(Position {
+                file: number,
+                offset: length.unwrap_or(0),
+            });
+        }
+
         let from = if number == start.file {
             start.offset
         } else {
             FILE_HEADER_LENGTH as u64
         };
-        let length = file
-            .metadata()
-            .map_err(|error| files.error(number, error))?
-            .len();
-        let to = if number == end.file {
-            end.offset.min(length)
-        } else {
-            length
-        };
+        let mut to = length.unwrap_or(0);
+        if number == end.file {
+            to = to.min(end.offset);
+        }
+
         if from >= to {
             continue;
         }
 
+        let io_error = |error| files.error(number, error);
+        let file = files.get(number).map_err(io_error)?;
         let mut scanner = Scanner::new(Window::new(&*file, SCAN_BLOCK), from, to);
-        while let Some(found) = scanner.next().map_err(|error| files.error(number, error))? {
+        while let Some(found) = scanner.next().map_err(io_error)? {
             if let Found::Record { offset, header, .. } = found {
                 let position = Position {
                     file: number,
@@ -660,7 +696,7 @@ pub fn scan_headers(
         }
     }
 
-    Ok(())
+    Ok(missing_from)
 }
 
 #[cfg(test)]
