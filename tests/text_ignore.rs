@@ -255,6 +255,28 @@ fn second_file_of_the_same_folder_overrides_the_first() {
 }
 
 #[test]
+fn rule_files_written_as_utf16_are_read() {
+    let text = "*.log\r\n!남김.log\r\n빌드/\r\n";
+    let encoded = |bom: [u8; 2], bytes_of: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        bom.into_iter()
+            .chain(text.encode_utf16().flat_map(bytes_of))
+            .collect()
+    };
+
+    for content in [
+        encoded([0xFF, 0xFE], u16::to_le_bytes),
+        encoded([0xFE, 0xFF], u16::to_be_bytes),
+    ] {
+        let mut rules = IgnoreSet::new();
+        rules.push_file(b"", &content);
+        assert_eq!(rules.check(b"a.log", false), Verdict::Ignored);
+        assert_eq!(rules.check("남김.log".as_bytes(), false), Verdict::Included);
+        assert_eq!(rules.check("x/빌드".as_bytes(), true), Verdict::Ignored);
+        assert_eq!(rules.check(b"a.txt", false), Verdict::None);
+    }
+}
+
+#[test]
 fn hostile_patterns_finish_quickly() {
     let started = std::time::Instant::now();
     let stars = "a*".repeat(200) + "b";

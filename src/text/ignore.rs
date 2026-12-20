@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::decode::UTF8_BOM;
+use super::decode::{Encoding, UTF8_BOM, decode, detect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -23,7 +24,12 @@ impl IgnoreSet {
 
     pub fn push_file(&mut self, dir: &[u8], content: &[u8]) {
         let dir = dir.strip_suffix(b"/").unwrap_or(dir);
-        let content = content.strip_prefix(UTF8_BOM).unwrap_or(content);
+        let content = match detect(content) {
+            encoding @ (Encoding::Utf16Le | Encoding::Utf16Be) => {
+                Cow::Owned(decode(content, encoding).into_bytes())
+            }
+            _ => Cow::Borrowed(content.strip_prefix(UTF8_BOM).unwrap_or(content)),
+        };
         let mut added = Vec::new();
 
         for line in content.split(|&byte| byte == b'\n') {
