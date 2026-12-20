@@ -232,14 +232,16 @@ impl Transaction {
         listing: Option<Listing>,
     ) -> Result<Id> {
         steps.sort_by(|left, right| left.path.cmp(&right.path));
-        let mut placed = Vec::new();
+        let folder = &self.folder;
         let changes_folder = !steps.is_empty() || !folder_names.is_empty();
-        let op_id = if !changes_folder && self.interrupted().is_none() {
+        let (op_id, cache) = if !changes_folder && self.interrupted().is_none() {
             let op_id = self.writer.put(&op)?;
-            self.writer.publish(&op_id).map_err(explain_unsettled)?;
-            op_id
+            let published = self.writer.publish_during(&op_id, |writer| {
+                cache_after(folder, writer, &op, listing, Vec::new())
+            });
+            (op_id, published.map_err(explain_unsettled)?)
         } else {
-            let mut held = Held::hold(&self.folder, steps, folder_names)?;
+            let mut held = Held::hold(folder, steps, folder_names)?;
             note_folder_names(&mut op, held.folder_names_before());
             let op_id = self.writer.put(&op)?;
             self.writer.write_journal(&op_id)?;
@@ -258,47 +260,46 @@ impl Transaction {
                 ));
             }
 
-            if let Err(error) = self.writer.publish(&op_id) {
-                if error.kind == ErrorKind::Unsettled {
+            let published = self.writer.publish_during(&op_id, |writer| {
+                cache_after(folder, writer, &op, listing, held.results())
+            });
+            let cache = match published {
+                Ok(cache) => cache,
+                Err(error) if error.kind == ErrorKind::Unsettled => {
                     return Err(explain_unsettled(error));
                 }
-
-                let restored = held.restore(&self.writer, &|| self.writer.new_tmp_path());
-                return Err(give_up(&mut self.writer, error, restored.is_ok()));
-            }
-
+                Err(error) => {
+                    let restored = held.restore(&self.writer, &|| self.writer.new_tmp_path());
+                    return Err(give_up(&mut self.writer, error, restored.is_ok()));
+                }
+            };
             let _ = self.writer.clear_journal();
-            placed = held.into_results();
-            op_id
+            (op_id, cache)
         };
 
-        self.save_cache(&op, listing, placed);
+        if let Some(bytes) = cache {
+            self.writer.save_cache(&bytes);
+        }
+
         self.writer.finish();
         Ok(op_id)
     }
+}
 
-    fn save_cache(
-        &self,
-        op: &Op,
-        listing: Option<Listing>,
-        placed: Vec<(WPath, Option<WorkFile>)>,
-    ) {
-        let Some(mut listing) = listing.or_else(|| self.cached_listing()) else {
-            return;
-        };
-        let is_moved = self
-            .writer
-            .read::<State>(&op.state_after)
-            .and_then(|state| {
-                let tree = tree_of(&self.writer, head_commit(&state)?)?;
-                listing.patch(Vec::new(), placed);
-                listing.move_to(&self.writer, tree)
-            });
-        if is_moved.is_ok() {
-            let bytes = pack_cache(&self.folder, self.writer.project(), &listing);
-            self.writer.save_cache(&bytes);
-        }
-    }
+fn cache_after(
+    folder: &Folder,
+    writer: &Writer,
+    op: &Op,
+    listing: Option<Listing>,
+    placed: Vec<(WPath, Option<WorkFile>)>,
+) -> Option<Vec<u8>> {
+    let load = || load_cache(folder, writer.project(), &writer.cache_path());
+    let mut listing = listing.or_else(load)?;
+    let state: State = writer.read(&op.state_after).ok()?;
+    let tree = tree_of(writer, head_commit(&state).ok()?).ok()?;
+    listing.patch(Vec::new(), placed);
+    listing.move_to(writer, tree).ok()?;
+    Some(pack_cache(folder, writer.project(), &listing))
 }
 
 fn note_folder_names<'a>(op: &mut Op, names: impl Iterator<Item = &'a WPath>) {

@@ -555,7 +555,7 @@ impl<'a> Held<'a> {
         )
     }
 
-    pub fn into_results(self) -> Vec<(WPath, Option<WorkFile>)> {
+    pub fn results(&self) -> Vec<(WPath, Option<WorkFile>)> {
         let seen_at = now();
         parallel_map(&self.items, |item| {
             let placed = item.step.after.and_then(|value| {

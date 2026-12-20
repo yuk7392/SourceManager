@@ -284,7 +284,8 @@ fn fill_clone(reading: &Reading, target: &Path, progress: CopyProgress) -> Resul
         mirror.publish()?;
     }
 
-    let placed = held.into_results();
+    let placed = held.results();
+    drop(held);
     let repo = Repo::open(&root)?;
     let _ = remember(&repo, tree, placed);
     Ok(CloneOutcome {

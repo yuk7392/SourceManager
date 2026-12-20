@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::failpoint;
@@ -167,7 +167,26 @@ pub fn read_head(layout: &Layout, project: &ProjectId) -> Result<Head> {
 }
 
 pub fn write_head(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {
-    let paths = layout.heads();
+    write_first_sheet(layout, project, head)?.write();
+    Ok(())
+}
+
+pub struct SecondSheet {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl SecondSheet {
+    pub fn write(self) {
+        let written = open_sheet(&self.path).and_then(|file| write_sheet(&file, &self.bytes));
+        if written.is_ok() {
+            failpoint::hit(failpoint::HEAD_SECOND);
+        }
+    }
+}
+
+pub fn write_first_sheet(layout: &Layout, project: &ProjectId, head: Head) -> Result<SecondSheet> {
+    let mut paths = layout.heads();
     let sheets = read_sheets(layout, project)?;
     let newest = newest(&sheets);
     let (first, second) = match newest {
@@ -188,14 +207,10 @@ pub fn write_head(layout: &Layout, project: &ProjectId, head: Head) -> Result<()
     }
 
     failpoint::hit(failpoint::HEAD_FIRST);
-    if open_sheet(&paths[second])
-        .and_then(|file| write_sheet(&file, &bytes))
-        .is_ok()
-    {
-        failpoint::hit(failpoint::HEAD_SECOND);
-    }
-
-    Ok(())
+    Ok(SecondSheet {
+        path: std::mem::take(&mut paths[second]),
+        bytes,
+    })
 }
 
 pub fn align_sheets(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {

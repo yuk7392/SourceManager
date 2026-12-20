@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use super::content::{lock, split};
 use super::files::{cut_after, flush_data_dir};
 use super::head::{
-    Head, Journal, align_sheets, confirm_journal, place_journal, prepare_journal, write_head,
+    Head, Journal, align_sheets, confirm_journal, place_journal, prepare_journal, write_first_sheet,
 };
 use super::index::Entry;
 use super::layout::{
@@ -274,6 +274,10 @@ impl Writer {
     }
 
     pub fn publish(&mut self, op: &Id) -> Result<()> {
+        self.publish_during(op, |_| ())
+    }
+
+    pub fn publish_during<T>(&mut self, op: &Id, work: impl FnOnce(&Self) -> T) -> Result<T> {
         self.check_settled()?;
         match self.pending() {
             Some(journal) if journal.op == *op => {}
@@ -286,17 +290,25 @@ impl Writer {
             end: self.flushed_end()?,
             op: *op,
         };
-        if let Err(error) = write_head(&self.store.layout, &self.store.project, head) {
-            if error.kind == ErrorKind::Unsettled {
-                self.unsettled = Some(error.clone());
-            }
+        let written = write_first_sheet(&self.store.layout, &self.store.project, head);
+        let second_sheet = match written {
+            Ok(second_sheet) => second_sheet,
+            Err(error) => {
+                if error.kind == ErrorKind::Unsettled {
+                    self.unsettled = Some(error.clone());
+                }
 
-            return Err(error);
-        }
+                return Err(error);
+            }
+        };
 
         self.store.head = head;
         self.interrupted = None;
-        Ok(())
+        let this = &*self;
+        Ok(std::thread::scope(|scope| {
+            scope.spawn(|| second_sheet.write());
+            work(this)
+        }))
     }
 
     pub fn clear_journal(&mut self) -> Result<()> {
