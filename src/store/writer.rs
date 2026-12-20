@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::ops::Deref;
@@ -13,8 +14,8 @@ use super::head::{
 };
 use super::index::Entry;
 use super::layout::{
-    Layout, ProjectId, acquire_lock, at, create_dir, format_text, read_format, remove_if_present,
-    remove_tree_if_present, retry, show, write_at,
+    Layout, ProjectId, acquire_lock, at, create_dir, format_text, is_missing, read_format,
+    remove_if_present, remove_tree_if_present, retry, show, write_at,
 };
 use super::message;
 use super::object::{Id, Kind, Object, Op, Ref};
@@ -324,33 +325,59 @@ fn empty_dir(dir: &Path) {
     }
 }
 
-pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
-    let already_exists = || {
-        Error::stopped(format!(
-            "이미 SourceManager 기록이 있습니다: {}",
-            show(layout.root())
-        ))
-    };
-    if layout.format().exists() {
-        return Err(already_exists());
-    }
-
-    create_dir(layout.root())?;
-    win::set_attributes(layout.root(), win::ATTRIBUTE_HIDDEN).map_err(at(layout.root()))?;
-    let lock = acquire_lock(layout)?;
-    if layout.format().exists() {
-        return Err(already_exists());
-    }
-
-    let [first_head, second_head] = layout.heads();
-    let holds_data = first_head.exists() || second_head.exists() || layout.data_dir().exists();
-    if holds_data && !layout.unfinished_format().exists() {
-        return Err(Error::damaged(format!(
-            "손상된 기록이 이미 있어 새로 만들지 않았습니다: {}",
-            show(layout.root())
+fn check_place_is_free(layout: &Layout) -> Result<()> {
+    const UNFINISHED: &[&str] = &[
+        "lock", "tmp", "head.a", "head.b", "data", "index", "journal", "cache",
+    ];
+    let place = show(layout.root());
+    let names = names_in(layout.root())?;
+    let holds = |wanted: &str| names.iter().any(|name| name == wanted);
+    if holds("format") {
+        return Err(Error::stopped(format!(
+            "이미 SourceManager 기록이 있습니다: {place}"
         )));
     }
 
+    let temporary_names = names_in(&layout.tmp_dir())?;
+    let is_unfinished = temporary_names.iter().any(|name| name == "format");
+    if !is_unfinished && ["head.a", "head.b", "data"].into_iter().any(holds) {
+        return Err(Error::damaged(format!(
+            "손상된 기록이 이미 있어 새로 만들지 않았습니다: {place}"
+        )));
+    }
+
+    let ours = match (is_unfinished, temporary_names.is_empty()) {
+        (true, _) => UNFINISHED,
+        (false, true) => &["lock", "tmp"],
+        (false, false) => &["lock"],
+    };
+    let is_foreign = |name: &OsString| ours.iter().all(|our| name != our);
+    if names.iter().any(is_foreign) {
+        return Err(Error::stopped(format!(
+            "다른 파일이 들어 있는 폴더라 기록을 만들지 않았습니다. 이 폴더를 옮긴 뒤 다시 실행하세요: {place}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn names_in(dir: &Path) -> Result<Vec<OsString>> {
+    let items = match fs::read_dir(dir) {
+        Err(error) if is_missing(&error) => return Ok(Vec::new()),
+        items => items.map_err(at(dir))?,
+    };
+    items
+        .map(|item| item.map(|item| item.file_name()).map_err(at(dir)))
+        .collect()
+}
+
+pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
+    check_place_is_free(layout)?;
+    create_dir(layout.root())?;
+    win::set_attributes(layout.root(), win::ATTRIBUTE_HIDDEN).map_err(at(layout.root()))?;
+    let lock = acquire_lock(layout)?;
+    check_place_is_free(layout)?;
+    let [first_head, second_head] = layout.heads();
     for path in [first_head, second_head, layout.journal(), layout.cache()] {
         remove_if_present(&path).map_err(at(&path))?;
     }
