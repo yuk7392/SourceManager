@@ -166,7 +166,7 @@ pub fn is_held_by_others(error: &io::Error) -> bool {
         .is_some_and(|code| HELD_BY_OTHERS.contains(&code))
 }
 
-fn open_shared(path: &std::path::Path) -> io::Result<Option<File>> {
+pub fn open_shared(path: &std::path::Path) -> io::Result<Option<File>> {
     let opened = OpenOptions::new()
         .read(true)
         .share_mode(win::SHARE_ALL)

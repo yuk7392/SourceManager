@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -13,7 +13,8 @@ use super::failpoint;
 use super::folder::{Folder, KEPT_ATTRIBUTES, now};
 use super::listing::WorkFile;
 use super::read::{
-    Digested, HELD_BY_OTHERS, describe, digest_file, is_gone, is_held_by_others, stat_of,
+    Digested, HELD_BY_OTHERS, describe, digest_file, is_gone, is_held_by_others, open_shared,
+    stat_of,
 };
 use crate::store::failpoint::hit;
 use crate::store::{FileValue, Store, compute_ref, parallel_map};
@@ -591,15 +592,7 @@ fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
     else {
         return Ok(Hold::Changed);
     };
-    let opened = win::open_held(&path).and_then(|file| {
-        if !is_program(&file)? {
-            return Ok(file);
-        }
-
-        drop(file);
-        refuse_running_program(&path)?;
-        win::open_held(&path)
-    });
+    let opened = refuse_running_program(&path).and_then(|()| win::open_held(&path));
     let file = match opened {
         Ok(file) => file,
         Err(error) if is_gone(&error) => return Ok(Hold::Changed),
@@ -616,7 +609,13 @@ fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
         return Ok(Hold::Held(file));
     }
 
-    let seen = digest_file(&file, info.size, &|reader| compute_ref(reader))?;
+    let readable = match open_shared(&path) {
+        Ok(Some(readable)) => readable,
+        Ok(None) => return Ok(Hold::Changed),
+        Err(error) if is_held_by_others(&error) => return Ok(Hold::Locked),
+        Err(error) => return Err(at(error)),
+    };
+    let seen = digest_file(&readable, info.size, &|reader| compute_ref(reader))?;
     Ok(match seen {
         Digested::Content(seen) if seen == content => Hold::Held(file),
         Digested::Content(_) => Hold::Changed,
@@ -625,20 +624,26 @@ fn hold_file(folder: &Folder, step: &Step) -> Result<Hold> {
     })
 }
 
-fn is_program(mut file: &File) -> io::Result<bool> {
-    let mut start = Vec::new();
-    file.take(2).read_to_end(&mut start)?;
-    file.rewind()?;
-    Ok(start == b"MZ")
-}
-
 fn refuse_running_program(path: &Path) -> io::Result<()> {
     let opened = OpenOptions::new()
         .write(true)
         .share_mode(win::SHARE_ALL)
         .open(path);
     match opened {
-        Err(error) if error.raw_os_error() == Some(win::ERROR_SHARING_VIOLATION) => Err(error),
+        Err(error)
+            if error.raw_os_error() == Some(win::ERROR_SHARING_VIOLATION) && is_program(path)? =>
+        {
+            Err(error)
+        }
         _ => Ok(()),
     }
+}
+
+fn is_program(path: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    if let Some(file) = open_shared(path)? {
+        file.take(2).read_to_end(&mut start)?;
+    }
+
+    Ok(start == b"MZ")
 }

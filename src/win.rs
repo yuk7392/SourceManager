@@ -600,7 +600,9 @@ pub fn open_for_move(path: &Path) -> io::Result<File> {
 
 pub fn open_held(path: &Path) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(GENERIC_READ | ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES)
+        .access_mode(
+            ACCESS_DELETE | ACCESS_READ_ATTRIBUTES | ACCESS_WRITE_ATTRIBUTES | ACCESS_SYNCHRONIZE,
+        )
         .share_mode(SHARE_READ | SHARE_DELETE)
         .custom_flags(FLAG_OPEN_REPARSE_POINT)
         .open(verbatim(path)?)
