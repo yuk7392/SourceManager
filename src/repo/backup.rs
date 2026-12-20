@@ -53,6 +53,7 @@ impl Repo {
             )));
         }
 
+        refuse_other_files(&place)?;
         let reading = self.read()?;
         let unsaved = unsaved_changes(&self.survey_unsaved(&reading)?.listing);
         let mut mirror = reading.store.mirror_to(&place.join(STORE_DIR))?;
@@ -137,6 +138,27 @@ impl Repo {
 
         cloned
     }
+}
+
+fn refuse_other_files(place: &Path) -> Result<()> {
+    let at = |error| Error::at_path(place, &error);
+    let items = match std::fs::read_dir(place) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        items => items.map_err(at)?,
+    };
+    for item in items {
+        let name = item.map_err(at)?.file_name();
+        if !name.eq_ignore_ascii_case(STORE_DIR) {
+            return Err(Error::stopped(format!(
+                "사본을 넣을 폴더에 다른 파일이나 폴더가 있어서 백업하지 않았습니다: {}\n  {}\n\
+                 백업할 다른 폴더를 고르세요.",
+                win::show_path(place),
+                name.display()
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn existing_path(path: &Path) -> Result<Option<PathBuf>> {

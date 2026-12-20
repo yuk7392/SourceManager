@@ -106,3 +106,46 @@ fn a_clone_never_lands_inside_the_record_it_reads() {
         }
     }
 }
+
+#[test]
+fn a_backup_changes_nothing_where_other_files_are() {
+    let place = Place::new("copies-live");
+    place.write("a", "1");
+    place.commit("1");
+    let first = backup(&place.repo(), &place.beside("usb")).unwrap().place;
+    let live = place.beside("live").join("project");
+    clone(&first, &live).unwrap();
+    place.write("a", "2");
+    place.write("b", "2");
+    place.commit("2");
+
+    let heads =
+        |root: &Path| ["head.a", "head.b"].map(|name| fs::read(root.join(".sm").join(name)).ok());
+    let before = heads(&live);
+    let refused = backup(&place.repo(), &place.beside("live")).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Stopped);
+    assert!(
+        refused.message.contains("다른 폴더를 고르세요"),
+        "{refused}"
+    );
+    assert!(heads(&live) == before);
+    assert!(
+        Repo::open(&live)
+            .unwrap()
+            .status()
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+
+    let unrelated = place.beside("notes").join("project");
+    fs::create_dir_all(unrelated.join("empty")).unwrap();
+    let refused = backup(&place.repo(), &place.beside("notes")).unwrap_err();
+    assert!(refused.message.contains("empty"), "{refused}");
+    assert_eq!(names_in(&unrelated), ["empty"]);
+
+    assert!(!backup(&place.repo(), &place.beside("usb")).unwrap().is_new);
+    let prepared = place.beside("prepared");
+    fs::create_dir_all(prepared.join("project")).unwrap();
+    assert!(backup(&place.repo(), &prepared).unwrap().is_new);
+}
