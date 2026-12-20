@@ -1,0 +1,502 @@
+mod check;
+mod content;
+pub mod failpoint;
+mod files;
+mod head;
+mod index;
+mod layout;
+mod mirror;
+mod object;
+mod record;
+mod writer;
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use check::{Cause, CheckReport, Damage};
+pub use content::{compute_ref, parallel_map, thread_count};
+pub use head::{Head, Journal};
+pub use layout::ProjectId;
+pub use mirror::Mirror;
+pub use object::{
+    Branch, ChunkList, Commit, Conflict, FileChange, FileValue, Id, Kind, Merge, Object, Op,
+    OpKind, Ref, RefKind, State, Timestamp, Tree, TreeEntry,
+};
+pub use record::Position;
+pub use writer::Writer;
+
+use content::lock;
+use files::{Appender, DataFiles};
+use head::JournalFile;
+use index::{Entry, Index, load_segments};
+use layout::{Layout, is_lock_held, read_format};
+use record::{HEADER_LENGTH, RecordHeader, read_fully};
+
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalState {
+    Clean,
+    Running(Journal),
+    Interrupted(Journal),
+    Damaged,
+}
+
+pub struct Store {
+    layout: Layout,
+    project: ProjectId,
+    head: Head,
+    journal: JournalState,
+    files: DataFiles,
+    index: Index,
+    appender: Mutex<Appender>,
+    rebuilding: Mutex<()>,
+    is_rebuilt: AtomicBool,
+}
+
+enum Attempt {
+    Read(Kind, Vec<u8>),
+    Damaged(Entry),
+    Absent,
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        let layout = Layout::new(root)?;
+        let project = read_format(&layout)?;
+        Self::load(layout, project, false)
+    }
+
+    fn load(layout: Layout, project: ProjectId, owns_lock: bool) -> Result<Self> {
+        let mut attempt = 1;
+        loop {
+            let segments = load_segments(&layout, &project);
+            let (head, journal) = read_status(&layout, &project, owns_lock)?;
+            let end = match journal {
+                JournalState::Interrupted(journal) => journal.end.max(head.end),
+                _ => head.end,
+            };
+            let files = DataFiles::new(&layout);
+            let (index, is_incomplete) =
+                Index::assemble(&layout, &project, &files, segments, head.end, end)?;
+            if is_incomplete && attempt < Index::LOAD_ATTEMPTS {
+                attempt += 1;
+                continue;
+            }
+
+            return Ok(Self {
+                appender: Mutex::new(Appender::new(&layout, &project, end)),
+                layout,
+                project,
+                head,
+                journal,
+                files,
+                index,
+                rebuilding: Mutex::new(()),
+                is_rebuilt: AtomicBool::new(false),
+            });
+        }
+    }
+
+    fn load_unpublished(
+        layout: Layout,
+        project: ProjectId,
+        head: Head,
+        end: Position,
+    ) -> Result<Self> {
+        let files = DataFiles::new(&layout);
+        let segments = load_segments(&layout, &project);
+        let (index, _) = Index::assemble(&layout, &project, &files, segments, head.end, end)?;
+        Ok(Self {
+            appender: Mutex::new(Appender::new(&layout, &project, end)),
+            layout,
+            project,
+            head,
+            journal: JournalState::Clean,
+            files,
+            index,
+            rebuilding: Mutex::new(()),
+            is_rebuilt: AtomicBool::new(false),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        self.layout.root()
+    }
+
+    pub fn project(&self) -> &ProjectId {
+        &self.project
+    }
+
+    pub fn head(&self) -> &Head {
+        &self.head
+    }
+
+    pub fn journal(&self) -> &JournalState {
+        &self.journal
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.layout.cache()
+    }
+
+    pub fn read<T: Object>(&self, id: &Id) -> Result<T> {
+        T::decode(&self.read_payload(id, T::KIND)?)
+    }
+
+    pub fn contains(&self, id: &Id) -> Result<bool> {
+        loop {
+            let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
+            if let Ok(Some(_)) = self.index.find(id) {
+                return Ok(true);
+            }
+
+            if was_rebuilt {
+                return Ok(false);
+            }
+
+            self.rebuild_index()?;
+        }
+    }
+
+    pub fn read_file(
+        &self,
+        content: &Ref,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        match content.kind {
+            RefKind::Blob => {
+                let length =
+                    u32::try_from(content.size).map_err(|_| damaged_object(&content.id))?;
+                sink(&self.read_chunk(&content.id, length)?)
+            }
+            RefKind::Chunks => {
+                let list: ChunkList = self.read(&content.id)?;
+                if list.size != content.size {
+                    return Err(damaged_object(&content.id));
+                }
+
+                content::deliver_in_order(&list, |id, length| self.read_chunk(id, length), sink)
+            }
+            RefKind::Tree => Err(content::not_a_file()),
+        }
+    }
+
+    pub fn read_file_to_vec(&self, content: &Ref) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.read_file(content, &mut |part| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    fn read_chunk(&self, id: &Id, length: u32) -> Result<Vec<u8>> {
+        let bytes = self.read_payload(id, Kind::Blob)?;
+        if bytes.len() == length as usize {
+            Ok(bytes)
+        } else {
+            Err(damaged_object(id))
+        }
+    }
+
+    fn read_payload(&self, id: &Id, kind: Kind) -> Result<Vec<u8>> {
+        loop {
+            let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
+            match self.try_read(id)? {
+                Attempt::Read(found, payload) if found == kind => return Ok(payload),
+                Attempt::Read(..) => return Err(damaged_object(id)),
+                Attempt::Damaged(entry) => {
+                    return Err(Error::damaged(format!(
+                        "기록이 손상되었습니다: {} (data/{:06}.dat의 {}번째 바이트)",
+                        id.short(),
+                        entry.position.file,
+                        entry.position.offset
+                    )));
+                }
+                Attempt::Absent if was_rebuilt => {
+                    return Err(Error::damaged(format!(
+                        "기록에 있어야 할 내용이 없습니다: {}",
+                        id.short()
+                    )));
+                }
+                Attempt::Absent => self.rebuild_index()?,
+            }
+        }
+    }
+
+    fn try_read(&self, id: &Id) -> Result<Attempt> {
+        let Ok(Some(entry)) = self.index.find(id) else {
+            return Ok(Attempt::Absent);
+        };
+        let position = entry.position;
+        lock(&self.appender).write_out_before(position)?;
+        let file = match self.files.get(position.file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Attempt::Absent),
+            Err(error) => return Err(self.files.error(position.file, error)),
+        };
+
+        let mut bytes = vec![0; entry.length() as usize];
+        let filled = read_fully(&*file, position.offset, &mut bytes)
+            .map_err(|error| self.files.error(position.file, error))?;
+        let Some((header, stored)) = bytes[..filled].split_first_chunk::<HEADER_LENGTH>() else {
+            return Ok(Attempt::Absent);
+        };
+        let header = RecordHeader::from_bytes(header)
+            .or_else(|| RecordHeader::from_bytes_with_one_wrong(header));
+        match header {
+            Some(header) if header.id == *id && header.stored_length == entry.stored_length => {
+                Ok(match header.unpack(stored) {
+                    Some(payload) => Attempt::Read(header.kind, payload),
+                    None => Attempt::Damaged(entry),
+                })
+            }
+            _ => Ok(Attempt::Absent),
+        }
+    }
+
+    fn rebuild_index(&self) -> Result<()> {
+        let _one_at_a_time = lock(&self.rebuilding);
+        if self.is_rebuilt.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let mut appender = lock(&self.appender);
+        appender.write_out()?;
+        self.index
+            .rebuild(&self.files, self.head.end, appender.end())?;
+        self.is_rebuilt.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn damaged_object(id: &Id) -> Error {
+    Error::damaged(format!("기록의 내용이 서로 맞지 않습니다: {}", id.short()))
+}
+
+fn read_status(
+    layout: &Layout,
+    project: &ProjectId,
+    owns_lock: bool,
+) -> Result<(Head, JournalState)> {
+    loop {
+        let file = head::read_journal(layout, project)?;
+        let head = head::read_head(layout, project)?;
+        let journal = match file {
+            JournalFile::Absent => return Ok((head, JournalState::Clean)),
+            JournalFile::Damaged => return Ok((head, JournalState::Damaged)),
+            JournalFile::Present(journal) if journal.is_finished(&head) => {
+                return Ok((head, JournalState::Clean));
+            }
+            JournalFile::Present(journal) => journal,
+        };
+
+        if owns_lock {
+            return Ok((head, JournalState::Interrupted(journal)));
+        }
+
+        if is_lock_held(layout) {
+            return Ok((head, JournalState::Running(journal)));
+        }
+
+        let is_unchanged = head::read_journal(layout, project)? == file
+            && head::read_head(layout, project)? == head;
+        if is_unchanged {
+            return Ok((head, JournalState::Interrupted(journal)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("sm-store-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.0.join(".sm")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn put_op(writer: &Writer, command: String) -> Result<Id> {
+        writer.put(&Op {
+            previous: writer.head().op,
+            kind: OpKind::Normal,
+            time: Timestamp {
+                unix_ms: 0,
+                offset_minutes: 0,
+            },
+            command,
+            message: String::new(),
+            state_before: Id::NONE,
+            state_after: Id::NONE,
+            target: Id::NONE,
+            below: Id::NONE,
+            redo: Vec::new(),
+            changes: Vec::new(),
+        })
+    }
+
+    fn texts() -> Vec<Vec<u8>> {
+        let mut seed = 1u64;
+        (0..500usize)
+            .map(|index| {
+                (0..4 + index % 360)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn create_with_texts(root: &Path, file_limit: u64) -> Vec<Ref> {
+        let mut stored = Vec::new();
+        let writer = Writer::create(root, |writer| {
+            lock(&writer.appender).set_file_limit(file_limit);
+            for text in texts() {
+                stored.push(writer.put_file(&mut text.as_slice())?);
+            }
+
+            put_op(writer, "init".into())
+        });
+        writer.unwrap().finish();
+        stored
+    }
+
+    fn assert_holds_texts(store: &Store, stored: &[Ref]) {
+        for (reference, text) in stored.iter().zip(texts()) {
+            assert_eq!(store.read_file_to_vec(reference).unwrap(), text);
+        }
+
+        let report = store.check(&mut |_, _| {}).unwrap();
+        assert!(report.is_intact(), "{report:?}");
+    }
+
+    #[test]
+    fn data_continues_in_the_next_file() {
+        let temp = TempDir::new("roll");
+        let stored = create_with_texts(&temp.root(), 8192);
+        let store = Store::open(&temp.root()).unwrap();
+        let file_count = store.layout.data_numbers().unwrap().len();
+        assert!(file_count > 10, "{file_count}");
+        assert_eq!(store.head().end.file as usize, file_count - 1);
+        for number in store.layout.data_numbers().unwrap() {
+            let bytes = fs::read(store.layout.data_file(number)).unwrap();
+            assert!(bytes.len() <= 8192);
+            assert_eq!(bytes[..32], record::file_header(number, store.project()));
+        }
+
+        assert_holds_texts(&store, &stored);
+
+        fs::remove_dir_all(temp.root().join("index")).unwrap();
+        assert_holds_texts(&Store::open(&temp.root()).unwrap(), &stored);
+
+        let copy = temp.0.join("copy");
+        let mut mirror = store.mirror_to(&copy).unwrap();
+        mirror.copy(&mut |_, _| {}).unwrap();
+        assert!(mirror.check(&mut |_, _| {}).unwrap().is_intact());
+        mirror.publish().unwrap();
+        assert_holds_texts(&Store::open(&copy).unwrap(), &stored);
+
+        Writer::open(&temp.root()).unwrap().finish();
+        fs::remove_file(store.layout.data_file(3)).unwrap();
+        let damaged = Store::open(&temp.root()).unwrap();
+        let report = damaged.check(&mut |_, _| {}).unwrap();
+        assert!(report.damages.len() > 2);
+        assert!(report.damages.iter().all(|damage| {
+            damage.cause == Cause::FileMissing && damage.position.file == 3 && damage.is_lost
+        }));
+    }
+
+    #[test]
+    fn an_index_that_wrongly_says_absent_is_rebuilt() {
+        let temp = TempDir::new("liar");
+        let stored = create_with_texts(&temp.root(), record::FILE_LIMIT);
+        let store = Store::open(&temp.root()).unwrap();
+        let mut entries = store
+            .index
+            .entries_between(0, 0, u64::MAX)
+            .into_iter()
+            .filter(|entry| entry.id != stored[40].id)
+            .collect::<Vec<_>>();
+        let last = entries.pop().unwrap();
+        for pair in entries.as_chunks_mut::<2>().0 {
+            let first = pair[0].position;
+            pair[0].position = pair[1].position;
+            pair[1].position = first;
+        }
+
+        entries.push(last);
+        entries.sort_by_key(|entry| entry.id);
+        fs::remove_dir_all(temp.root().join("index")).unwrap();
+        fs::create_dir(temp.root().join("index")).unwrap();
+        index::install_segment(&store.layout, store.project(), store.head().end, &entries);
+
+        let deceived = Store::open(&temp.root()).unwrap();
+        assert!(matches!(deceived.index.find(&stored[40].id), Ok(None)));
+        assert!(deceived.contains(&stored[40].id).unwrap());
+        assert_holds_texts(&deceived, &stored);
+        assert_holds_texts(&Store::open(&temp.root()).unwrap(), &stored);
+
+        for file in fs::read_dir(temp.root().join("index")).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+
+        index::install_segment(&store.layout, store.project(), store.head().end, &entries);
+        let mut writer = Writer::open(&temp.root()).unwrap();
+        for (reference, text) in stored.iter().zip(texts()) {
+            assert_eq!(writer.put_file(&mut text.as_slice()).unwrap(), *reference);
+        }
+
+        let op = put_op(&writer, "again".into()).unwrap();
+        writer.publish(&op).unwrap();
+        writer.finish();
+        assert_holds_texts(&Store::open(&temp.root()).unwrap(), &stored);
+    }
+
+    #[test]
+    fn many_threads_survive_a_rebuild() {
+        let temp = TempDir::new("rebuild-threads");
+        let stored = create_with_texts(&temp.root(), record::FILE_LIMIT);
+        let path = fs::read_dir(temp.root().join("index"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[4096 + 10] ^= 1;
+        bytes[2 * 4096 + 10] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let writer = Writer::open(&temp.root()).unwrap();
+        let items: Vec<_> = stored.iter().zip(texts()).collect();
+        let outcomes = parallel_map(&items, |(reference, text)| {
+            let mut fresh = text.clone();
+            fresh.push(1);
+            let added = writer.put_file(&mut fresh.as_slice()).unwrap();
+            writer.read_file_to_vec(&added).unwrap() == fresh
+                && writer.read_file_to_vec(reference).unwrap() == *text
+        });
+        assert!(outcomes.into_iter().all(|is_right| is_right));
+    }
+}

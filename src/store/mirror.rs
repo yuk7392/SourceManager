@@ -1,0 +1,202 @@
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+
+use super::check::CheckReport;
+use super::failpoint;
+use super::files::cut_after;
+use super::head::{Head, write_head};
+use super::layout::{Layout, acquire_lock, at, create_dir, read_format, show, write_at};
+use super::record::{Position, read_fully};
+use super::writer::{begin_new, finish_new};
+use super::{JournalState, Store};
+use crate::{Error, Result, win};
+
+const COPY_SIZE: usize = 4 * 1024 * 1024;
+
+pub struct Mirror<'a> {
+    source: &'a Store,
+    target: Store,
+    is_new: bool,
+    _lock: File,
+}
+
+impl Store {
+    pub fn mirror_to(&self, target_root: &Path) -> Result<Mirror<'_>> {
+        let layout = Layout::new(target_root)?;
+        if layout.format().exists() {
+            self.reopen_mirror(layout)
+        } else {
+            self.start_mirror(layout)
+        }
+    }
+
+    fn start_mirror(&self, layout: Layout) -> Result<Mirror<'_>> {
+        let lock = begin_new(&layout, &self.project)?;
+        Ok(Mirror {
+            source: self,
+            target: Store::load_unpublished(
+                layout,
+                self.project,
+                Head::UNPUBLISHED,
+                Position::START,
+            )?,
+            is_new: true,
+            _lock: lock,
+        })
+    }
+
+    fn reopen_mirror(&self, layout: Layout) -> Result<Mirror<'_>> {
+        let place = show(layout.root());
+        if read_format(&layout)? != self.project {
+            return Err(Error::stopped(format!(
+                "다른 프로젝트의 사본이 있어 덮어쓰지 않았습니다: {place}"
+            )));
+        }
+
+        let lock = acquire_lock(&layout)?;
+        let target = Store::load(layout.clone(), self.project, true)?;
+        let is_prefix = target.head.end <= self.head.end
+            && target.contains(&target.head.op)?
+            && matches!(
+                (
+                    self.index.find(&target.head.op),
+                    target.index.find(&target.head.op)
+                ),
+                (Ok(Some(ours)), Ok(Some(theirs))) if ours == theirs
+            );
+        if target.journal != JournalState::Clean || !is_prefix {
+            return Err(Error::stopped(format!(
+                "사본에 원본에 없는 기록이 있어 덮어쓰지 않았습니다: {place}"
+            )));
+        }
+
+        create_dir(&layout.index_dir())?;
+        target.index.delete_unused_files();
+        cut_after(&layout, target.head.end)?;
+        Ok(Mirror {
+            source: self,
+            target,
+            is_new: false,
+            _lock: lock,
+        })
+    }
+}
+
+impl Mirror<'_> {
+    pub fn previous(&self) -> Option<&Head> {
+        (!self.is_new).then_some(&self.target.head)
+    }
+
+    pub fn copy(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<u64> {
+        let start = self.target.head.end;
+        let end = self.source.head.end;
+        let mut ranges = Vec::new();
+        for number in start.file..=end.file {
+            let from = if number == start.file {
+                start.offset
+            } else {
+                0
+            };
+            let to = self.source.data_length(number, end)?;
+            if to < from {
+                return Err(too_short(self.source, number));
+            }
+
+            ranges.push((number, from, to));
+        }
+
+        let total: u64 = ranges.iter().map(|(_, from, to)| to - from).sum();
+        let mut done = 0;
+        for (number, from, to) in ranges.into_iter().filter(|(_, from, to)| from < to) {
+            self.copy_range(number, from, to, &mut |bytes| {
+                done += bytes;
+                progress(done, total);
+            })?;
+        }
+
+        self.target = Store::load_unpublished(
+            self.target.layout.clone(),
+            self.target.project,
+            self.target.head,
+            end,
+        )?;
+        Ok(total)
+    }
+
+    fn copy_range(
+        &self,
+        number: u32,
+        from: u64,
+        to: u64,
+        copied: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let source = self
+            .source
+            .files
+            .get(number)
+            .map_err(|error| self.source.files.error(number, error))?;
+        let path = self.target.layout.data_file(number);
+        let target = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(at(&path))?;
+        let mut buffer = vec![0; COPY_SIZE.min((to - from) as usize)];
+        let mut offset = from;
+        while offset < to {
+            let wanted = buffer.len().min((to - offset) as usize);
+            let filled = read_fully(&*source, offset, &mut buffer[..wanted])
+                .map_err(|error| self.source.files.error(number, error))?;
+            if filled < wanted {
+                return Err(too_short(self.source, number));
+            }
+
+            if failpoint::is_due(failpoint::DATA_PARTIAL) {
+                let _ = write_at(&target, offset, &buffer[..wanted / 2]);
+                failpoint::die();
+            }
+
+            write_at(&target, offset, &buffer[..wanted]).map_err(at(&path))?;
+            offset += wanted as u64;
+            copied(wanted as u64);
+        }
+
+        failpoint::hit(failpoint::DATA_BEFORE_FLUSH);
+        win::flush_file(&target).map_err(at(&path))?;
+        failpoint::hit(failpoint::DATA_AFTER_FLUSH);
+        Ok(())
+    }
+
+    pub fn check(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
+        let mut report = self.target.check(progress)?;
+        report.damaged_heads.clear();
+        Ok(report)
+    }
+
+    pub fn publish(mut self) -> Result<()> {
+        let head = Head {
+            sequence: self.target.head.sequence + 1,
+            ..self.source.head
+        };
+        if super::content::lock(&self.target.appender).end() != head.end {
+            return Err(Error::stopped("복사를 마치지 않은 사본은 쓸 수 없습니다."));
+        }
+
+        write_head(&self.target.layout, &self.target.project, head)?;
+        if self.is_new {
+            finish_new(&self.target.layout)?;
+        }
+
+        self.target.head = head;
+        self.target.index.save(head.end);
+        Ok(())
+    }
+}
+
+fn too_short(store: &Store, number: u32) -> Error {
+    Error::damaged(format!(
+        "기록 파일이 있어야 할 길이보다 짧습니다: {}",
+        show(&store.layout.data_file(number))
+    ))
+}

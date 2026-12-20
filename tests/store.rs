@@ -1,0 +1,903 @@
+mod store_support;
+
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use sourcemanager::store::{
+    Cause, Id, JournalState, Op, RefKind, Store, Writer, compute_ref, parallel_map,
+};
+use sourcemanager::{ErrorKind, win};
+use store_support::*;
+
+fn varied_files() -> Files {
+    let mut noise = Noise::new(1);
+    vec![
+        ("가나다/빈 파일".into(), Vec::new()),
+        ("가나다/한 글자".into(), vec![b'x']),
+        ("crlf.txt".into(), b"a\r\nb\r\n".repeat(500)),
+        ("zeros".into(), vec![0; 3_000_000]),
+        ("noise-64k".into(), noise.bytes(65_536)),
+        ("noise-64k-1".into(), noise.bytes(65_537)),
+        ("noise-5m".into(), noise.bytes(5_000_000)),
+        ("noise-11m".into(), noise.bytes(11_000_000)),
+    ]
+}
+
+#[test]
+fn contents_survive_reopening() {
+    let temp = TempDir::new("round-trip");
+    let files = varied_files();
+    let first = create(&temp.root(), "init", &files);
+    let more = small_files("more", 300);
+    let second = append(&temp.root(), "more", &more);
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(store.head().op, second);
+    assert_eq!(*store.journal(), JournalState::Clean);
+    assert_holds(&store, &first, &files);
+    assert_holds(&store, &second, &more);
+    assert_eq!(history(&store), ["init", "more"]);
+    assert!(store.contains(&first).unwrap());
+    assert!(!store.contains(&Id([9; 32])).unwrap());
+    assert_intact(&store);
+
+    let attributes = win::attributes(&temp.root()).unwrap();
+    assert_ne!(attributes & win::ATTRIBUTE_HIDDEN, 0);
+    let format = fs::read_to_string(temp.root().join("format")).unwrap();
+    assert!(format.starts_with("sourcemanager\nformat 1\nproject "));
+}
+
+#[test]
+fn references_can_be_computed_without_a_store() {
+    let temp = TempDir::new("compute");
+    create(&temp.root(), "init", &Vec::new());
+    let writer = Writer::open(&temp.root()).unwrap();
+    for (path, bytes) in varied_files() {
+        let stored = writer.put_file(&mut bytes.as_slice()).unwrap();
+        assert_eq!(
+            compute_ref(&mut bytes.as_slice()).unwrap(),
+            stored,
+            "{path}"
+        );
+        assert!(
+            stored.kind == RefKind::Blob || bytes.len() > 65_536,
+            "{path}"
+        );
+        assert!(writer.read_file_to_vec(&stored).unwrap() == bytes, "{path}");
+    }
+}
+
+#[test]
+fn known_content_is_not_stored_again() {
+    let temp = TempDir::new("dedupe");
+    let files = varied_files();
+    create(&temp.root(), "init", &files);
+    let before = data_bytes(&temp.root());
+    append(&temp.root(), "same", &files);
+    assert!(data_bytes(&temp.root()) - before < 4096);
+
+    let mut edited = files[7].1.clone();
+    edited.splice(5_000_000..5_000_000, *b"inserted");
+    let before = data_bytes(&temp.root());
+    append(&temp.root(), "edited", &vec![("noise-11m".into(), edited)]);
+    let grown = data_bytes(&temp.root()) - before;
+    assert!(grown < 3 * 1024 * 1024, "{grown}");
+}
+
+#[test]
+fn many_threads_store_and_read_together() {
+    let temp = TempDir::new("threads");
+    create(&temp.root(), "init", &Vec::new());
+    let mut files = small_files("many", 2000);
+    files.extend(small_files("many", 2000));
+    files.extend(varied_files());
+    let writer = Writer::open(&temp.root()).unwrap();
+    let stored = parallel_map(&files, |(_, bytes)| {
+        let reference = writer.put_file(&mut bytes.as_slice()).unwrap();
+        assert!(writer.read_file_to_vec(&reference).unwrap() == *bytes);
+        reference
+    });
+    assert_eq!(stored[..2000], stored[2000..4000]);
+    let again = parallel_map(&files, |(_, bytes)| {
+        compute_ref(&mut bytes.as_slice()).unwrap()
+    });
+    assert_eq!(stored, again);
+    drop(writer);
+
+    append(&temp.root(), "real", &files[..2000].to_vec());
+    let store = Store::open(&temp.root()).unwrap();
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert!(report.is_intact());
+    assert!(report.records < 2010, "{}", report.records);
+}
+
+#[test]
+fn leftovers_after_the_end_are_ignored_and_cut() {
+    let temp = TempDir::new("leftovers");
+    let files = small_files("a", 10);
+    create(&temp.root(), "init", &files);
+    let clean = data_bytes(&temp.root());
+
+    let writer = Writer::open(&temp.root()).unwrap();
+    record(&writer, "lost", &small_files("lost", 50)).unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    assert!(data_bytes(&temp.root()) > clean);
+    fs::write(temp.root().join("data/000001.dat"), b"SMDATA1\0garbage").unwrap();
+    fs::write(temp.root().join("tmp/leftover"), b"x").unwrap();
+    win::set_attributes(&temp.root().join("tmp/leftover"), win::ATTRIBUTE_READONLY).unwrap();
+    fs::create_dir_all(temp.root().join("tmp/dir/deep")).unwrap();
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init"]);
+    assert_intact(&store);
+
+    drop(Writer::open(&temp.root()).unwrap());
+    assert_eq!(data_bytes(&temp.root()), clean);
+    assert_eq!(fs::read_dir(temp.root().join("tmp")).unwrap().count(), 0);
+    let op = append(&temp.root(), "next", &files);
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init", "next"]);
+    assert_holds(&store, &op, &files);
+    assert_intact(&store);
+}
+
+#[test]
+fn shortened_data_stops_writing_but_not_reading() {
+    let temp = TempDir::new("short");
+    let first = create(&temp.root(), "init", &small_files("a", 5));
+    append(&temp.root(), "next", &small_files("b", 5));
+    let path = temp.root().join("data/000000.dat");
+    let length = fs::metadata(&path).unwrap().len();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(length - 10).unwrap();
+    drop(file);
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_holds(&store, &first, &small_files("a", 5));
+    let error = store.read::<Op>(&store.head().op).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Damaged);
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert_eq!(report.damages.len(), 1, "{report:?}");
+    assert_eq!(report.damages[0].id, Some(store.head().op));
+    let refused = Writer::open(&temp.root()).err().unwrap();
+    assert_eq!(refused.kind, ErrorKind::Damaged);
+}
+
+#[test]
+fn one_damaged_head_is_survived_and_repaired() {
+    for name in ["head.a", "head.b"] {
+        let temp = TempDir::new(name);
+        create(&temp.root(), "init", &small_files("a", 5));
+        append(&temp.root(), "next", &small_files("b", 5));
+        let path = temp.root().join(name);
+        for damage in [
+            Vec::new(),
+            vec![0; 108],
+            fs::read(&path).unwrap()[..54].to_vec(),
+        ] {
+            fs::write(&path, &damage).unwrap();
+            let store = Store::open(&temp.root()).unwrap();
+            assert_eq!(history(&store)[..2], ["init", "next"]);
+            let report = store.check(&mut |_, _| {}).unwrap();
+            assert_eq!(report.damaged_heads, [name]);
+            assert!(!report.is_intact());
+            append(&temp.root(), "repair", &Vec::new());
+            assert_intact(&Store::open(&temp.root()).unwrap());
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(Store::open(&temp.root()).is_ok());
+    }
+}
+
+#[test]
+fn a_reader_waits_for_a_head_that_is_being_written() {
+    let temp = TempDir::new("torn-heads");
+    create(&temp.root(), "init", &Vec::new());
+    let paths = ["head.a", "head.b"].map(|name| temp.root().join(name));
+    let whole = fs::read(&paths[0]).unwrap();
+    for path in &paths {
+        let mut torn = whole.clone();
+        torn[8] ^= 2;
+        fs::write(path, torn).unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(40));
+            fs::write(&paths[0], &whole).unwrap();
+        });
+        assert_eq!(history(&Store::open(&temp.root()).unwrap()), ["init"]);
+    });
+}
+
+#[test]
+fn two_damaged_heads_stop_everything() {
+    let temp = TempDir::new("both-heads");
+    create(&temp.root(), "init", &small_files("a", 5));
+    for name in ["head.a", "head.b"] {
+        let mut bytes = fs::read(temp.root().join(name)).unwrap();
+        bytes[20] ^= 1;
+        fs::write(temp.root().join(name), bytes).unwrap();
+    }
+
+    let before = data_bytes(&temp.root());
+    let reading = Store::open(&temp.root()).err().unwrap();
+    assert_eq!(reading.kind, ErrorKind::Damaged);
+    let writing = Writer::open(&temp.root()).err().unwrap();
+    assert_eq!(writing.kind, ErrorKind::Damaged);
+    assert_eq!(data_bytes(&temp.root()), before);
+}
+
+#[test]
+fn a_lost_or_damaged_index_is_rebuilt_silently() {
+    let temp = TempDir::new("index");
+    let files = small_files("a", 400);
+    let op = create(&temp.root(), "init", &files);
+    append(&temp.root(), "next", &small_files("b", 400));
+    let holds = || {
+        let store = Store::open(&temp.root()).unwrap();
+        assert_holds(&store, &op, &files);
+        assert_eq!(history(&store)[..2], ["init", "next"]);
+        assert!(!store.contains(&Id([7; 32])).unwrap());
+    };
+    holds();
+    assert!(!index_files(&temp.root()).is_empty());
+
+    let pristine: Vec<_> = index_files(&temp.root())
+        .into_iter()
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    let restore = || {
+        for path in index_files(&temp.root()) {
+            fs::remove_file(path).unwrap();
+        }
+
+        for (path, bytes) in &pristine {
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    let (target, bytes) = &pristine[0];
+    for position in (0..bytes.len()).step_by(511) {
+        let mut broken = bytes.clone();
+        broken[position] ^= 0xFF;
+        restore();
+        fs::write(target, &broken).unwrap();
+        holds();
+    }
+
+    for length in [0, 100, 4096, bytes.len() - 1] {
+        restore();
+        fs::write(target, &bytes[..length]).unwrap();
+        holds();
+    }
+
+    fs::remove_dir_all(temp.root().join("index")).unwrap();
+    holds();
+    append(&temp.root(), "after", &small_files("c", 200));
+    holds();
+    assert!(!index_files(&temp.root()).is_empty());
+    assert_intact(&Store::open(&temp.root()).unwrap());
+}
+
+#[test]
+fn an_index_from_another_history_is_not_believed() {
+    let temp = TempDir::new("foreign-index");
+    create(&temp.root(), "init", &small_files("a", 10));
+    let saved = temp.join("saved");
+    fs::create_dir(&saved).unwrap();
+    for part in ["head.a", "head.b"] {
+        fs::copy(temp.root().join(part), saved.join(part)).unwrap();
+    }
+
+    append(&temp.root(), "one", &small_files("one", 300));
+    let stale: Vec<_> = index_files(&temp.root())
+        .into_iter()
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    assert!(!stale.is_empty());
+    for part in ["head.a", "head.b"] {
+        fs::copy(saved.join(part), temp.root().join(part)).unwrap();
+    }
+
+    assert_eq!(history(&Store::open(&temp.root()).unwrap()), ["init"]);
+
+    let files = small_files("two", 500);
+    let op = append(&temp.root(), "two", &files);
+    for (path, bytes) in stale {
+        fs::write(path, bytes).unwrap();
+    }
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init", "two"]);
+    assert_holds(&store, &op, &files);
+}
+
+#[test]
+fn many_small_commits_keep_few_index_files() {
+    let temp = TempDir::new("small-commits");
+    create(&temp.root(), "init", &small_files("base", 3000));
+    let mut expected = vec!["init".to_owned()];
+    for round in 0..60 {
+        let label = format!("r{round}");
+        append(&temp.root(), &label, &small_files(&label, 20));
+        expected.push(label);
+        assert!(index_files(&temp.root()).len() <= 6);
+    }
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), expected);
+}
+
+#[test]
+fn only_one_writer_at_a_time() {
+    let temp = TempDir::new("writers");
+    create(&temp.root(), "init", &small_files("a", 5));
+    let writer = Writer::open(&temp.root()).unwrap();
+    let started = Instant::now();
+    let refused = Writer::open(&temp.root()).err().unwrap();
+    assert_eq!(refused.kind, ErrorKind::Stopped);
+    assert!(refused.message.starts_with("다른 sm 명령이 실행 중입니다"));
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert_eq!(history(&Store::open(&temp.root()).unwrap()), ["init"]);
+    drop(writer);
+    assert!(Writer::open(&temp.root()).is_ok());
+}
+
+#[test]
+fn readers_always_see_one_whole_state() {
+    let temp = TempDir::new("readers");
+    create(&temp.root(), "init", &small_files("a", 50));
+    let is_done = AtomicBool::new(false);
+    let opened = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut last = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    let store = Store::open(&temp.root()).unwrap();
+                    let sequence = store.head().sequence;
+                    assert!(sequence >= last, "{sequence} < {last}");
+                    last = sequence;
+                    assert_eq!(history(&store).len() as u64, sequence);
+                    assert_intact(&store);
+                    assert!(!matches!(
+                        store.journal(),
+                        JournalState::Interrupted(_) | JournalState::Damaged
+                    ));
+                    opened.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+
+        for round in 0..80 {
+            let mut writer = Writer::open(&temp.root()).unwrap();
+            let label = format!("r{round}");
+            let op = record(&writer, &label, &small_files(&label, 40)).unwrap();
+            writer.write_journal(&op).unwrap();
+            writer.publish(&op).unwrap();
+            writer.finish();
+        }
+
+        is_done.store(true, Ordering::Relaxed);
+    });
+    assert!(opened.load(Ordering::Relaxed) > 20);
+    assert_intact(&Store::open(&temp.root()).unwrap());
+}
+
+#[test]
+fn an_interrupted_command_stays_readable_until_it_is_settled() {
+    let temp = TempDir::new("journal");
+    create(&temp.root(), "init", &small_files("a", 5));
+    let files = small_files("cut", 200);
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let cut = record(&writer, "cut", &files).unwrap();
+    writer.write_journal(&cut).unwrap();
+    let running = Store::open(&temp.root()).unwrap();
+    assert!(matches!(running.journal(), JournalState::Running(journal) if journal.op == cut));
+    drop(writer);
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert!(matches!(store.journal(), JournalState::Interrupted(journal) if journal.op == cut));
+    assert_eq!(history(&store), ["init"]);
+    assert_holds(&store, &cut, &files);
+    assert_intact(&store);
+
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    assert!(matches!(writer.journal(), JournalState::Interrupted(journal) if journal.op == cut));
+    assert_holds(&writer, &cut, &files);
+    let undo = record(&writer, "undo", &small_files("u", 3)).unwrap();
+    writer.write_journal(&undo).unwrap();
+    writer.publish(&undo).unwrap();
+    writer.finish();
+    assert!(!temp.root().join("journal").exists());
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Clean);
+    assert_eq!(history(&store), ["init", "undo"]);
+    assert_holds(&store, &cut, &files);
+    assert_intact(&store);
+}
+
+#[test]
+fn an_interrupted_op_can_be_published_as_it_is() {
+    let temp = TempDir::new("adopt");
+    create(&temp.root(), "init", &Vec::new());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let cut = record(&writer, "cut", &small_files("cut", 5)).unwrap();
+    writer.write_journal(&cut).unwrap();
+    drop(writer);
+
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    writer.publish(&cut).unwrap();
+    assert!(temp.root().join("journal").exists());
+    let undo = record(&writer, "undo", &Vec::new()).unwrap();
+    writer.write_journal(&undo).unwrap();
+    writer.publish(&undo).unwrap();
+    writer.finish();
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init", "cut", "undo"]);
+}
+
+#[test]
+fn a_rolled_back_command_leaves_nothing() {
+    let temp = TempDir::new("rollback");
+    create(&temp.root(), "init", &Vec::new());
+    let clean = data_bytes(&temp.root());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let op = record(&writer, "cut", &small_files("cut", 5)).unwrap();
+    writer.write_journal(&op).unwrap();
+    writer.clear_journal().unwrap();
+    drop(writer);
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Clean);
+    assert_eq!(history(&store), ["init"]);
+    drop(Writer::open(&temp.root()).unwrap());
+    assert_eq!(data_bytes(&temp.root()), clean);
+}
+
+#[test]
+fn a_damaged_journal_stops_writing_and_is_kept() {
+    let temp = TempDir::new("bad-journal");
+    create(&temp.root(), "init", &Vec::new());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let op = record(&writer, "cut", &small_files("cut", 5)).unwrap();
+    writer.write_journal(&op).unwrap();
+    drop(writer);
+    let path = temp.root().join("journal");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[40] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let before = data_bytes(&temp.root());
+
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Damaged);
+    assert!(store.check(&mut |_, _| {}).unwrap().is_journal_damaged);
+    let refused = Writer::open(&temp.root()).err().unwrap();
+    assert_eq!(refused.kind, ErrorKind::Damaged);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(data_bytes(&temp.root()), before);
+}
+
+#[test]
+fn a_finished_journal_that_comes_back_is_not_an_interruption() {
+    let temp = TempDir::new("old-journal");
+    create(&temp.root(), "init", &Vec::new());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    let op = record(&writer, "one", &small_files("one", 5)).unwrap();
+    writer.write_journal(&op).unwrap();
+    let old = fs::read(temp.root().join("journal")).unwrap();
+    writer.publish(&op).unwrap();
+    drop(writer);
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Clean);
+
+    append(&temp.root(), "two", &small_files("two", 5));
+    assert!(!temp.root().join("journal").exists());
+    fs::write(temp.root().join("journal"), old).unwrap();
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(*store.journal(), JournalState::Clean);
+    append(&temp.root(), "three", &Vec::new());
+    assert!(!temp.root().join("journal").exists());
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init", "one", "two", "three"]);
+}
+
+#[test]
+fn checking_names_the_object_behind_any_flipped_byte() {
+    let temp = TempDir::new("flip");
+    let texts = small_files("a", 4);
+    let first = create(&temp.root(), "init", &texts);
+    let noise_file = vec![("n".into(), Noise::new(3).bytes(300))];
+    let second = append(&temp.root(), "next", &noise_file);
+    let path = temp.root().join("data/000000.dat");
+    let pristine = fs::read(&path).unwrap();
+
+    let mut records = Vec::new();
+    let mut offset = 32;
+    while offset < pristine.len() {
+        let stored = u32::from_le_bytes(pristine[offset + 8..offset + 12].try_into().unwrap());
+        let length = 52 + stored as usize;
+        let id = Id(pristine[offset + 16..offset + 48].try_into().unwrap());
+        records.push((offset, length, id));
+        offset += length;
+    }
+
+    assert!(records.len() >= 8);
+
+    let mut noise = Noise::new(5);
+    for position in 0..pristine.len() {
+        let mut broken = pristine.clone();
+        broken[position] ^= (noise.next() as u8).max(1);
+        fs::write(&path, &broken).unwrap();
+        let store = Store::open(&temp.root()).unwrap();
+        let report = store.check(&mut |_, _| {}).unwrap();
+        let is_same_after_inflating = report.damages.is_empty();
+        if is_same_after_inflating {
+            let (offset, ..) = *records
+                .iter()
+                .rfind(|(offset, ..)| *offset <= position)
+                .unwrap();
+            assert!(position >= offset + 52 && pristine[offset + 5] == 1);
+            assert_holds(&store, &first, &texts);
+            assert_holds(&store, &second, &noise_file);
+            continue;
+        }
+
+        assert_eq!(report.damages.len(), 1, "{position}: {report:?}");
+        let damage = &report.damages[0];
+        if position < 32 {
+            assert_eq!(damage.cause, Cause::FileHeader);
+            continue;
+        }
+
+        let (offset, length, id) = *records
+            .iter()
+            .rfind(|(offset, ..)| *offset <= position)
+            .unwrap();
+        assert_eq!(damage.id, Some(id), "{position}");
+        assert_eq!(damage.position.offset, offset as u64);
+        assert_eq!(damage.length, length as u64);
+        let is_header = position < offset + 52;
+        assert_eq!(damage.is_lost, !is_header);
+        let expected = if is_header {
+            Cause::RecordHeader
+        } else {
+            Cause::Content
+        };
+        assert_eq!(damage.cause, expected);
+    }
+}
+
+#[test]
+fn wider_damage_is_skipped_and_reported() {
+    let temp = TempDir::new("wide");
+    let files = small_files("a", 300);
+    create(&temp.root(), "init", &files);
+    append(&temp.root(), "next", &small_files("b", 300));
+    let path = temp.root().join("data/000000.dat");
+    let pristine = fs::read(&path).unwrap();
+    let mut broken = pristine.clone();
+    broken[5000..9000].fill(0);
+    fs::write(&path, &broken).unwrap();
+
+    let known = Store::open(&temp.root()).unwrap();
+    let report = known.check(&mut |_, _| {}).unwrap();
+    assert!(report.damages.len() > 10);
+    assert!(report.damages.iter().all(|damage| damage.id.is_some()));
+    assert!(report.damages.iter().all(|damage| damage.is_lost));
+
+    fs::remove_dir_all(temp.root().join("index")).unwrap();
+    let store = Store::open(&temp.root()).unwrap();
+    let blind = store.check(&mut |_, _| {}).unwrap();
+    assert!(!blind.damages.is_empty() && blind.damages.len() <= 3);
+    assert_eq!(history(&store), ["init", "next"]);
+
+    fs::write(&path, &pristine).unwrap();
+    assert_intact(&Store::open(&temp.root()).unwrap());
+    fs::remove_file(&path).unwrap();
+    let store = Store::open(&temp.root()).unwrap();
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert!(
+        report
+            .damages
+            .iter()
+            .any(|damage| damage.cause == Cause::FileMissing)
+    );
+}
+
+#[test]
+fn storing_the_same_content_again_heals_it() {
+    let temp = TempDir::new("heal");
+    let files = vec![("n".into(), Noise::new(3).bytes(30_000))];
+    let op = create(&temp.root(), "init", &files);
+    let path = temp.root().join("data/000000.dat");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20_000] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let store = Store::open(&temp.root()).unwrap();
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert!(report.damages[0].is_lost);
+
+    append(&temp.root(), "again", &files);
+    let store = Store::open(&temp.root()).unwrap();
+    assert_holds(&store, &op, &files);
+    let report = store.check(&mut |_, _| {}).unwrap();
+    assert_eq!(report.damages.len(), 1);
+    assert!(!report.damages[0].is_lost);
+}
+
+#[test]
+fn unknown_places_are_refused() {
+    let temp = TempDir::new("format");
+    let missing = Store::open(&temp.root()).err().unwrap();
+    assert_eq!(missing.kind, ErrorKind::Stopped);
+
+    create(&temp.root(), "init", &Vec::new());
+    let twice = Writer::create(&temp.root(), |writer| record(writer, "x", &Vec::new()));
+    assert_eq!(twice.err().unwrap().kind, ErrorKind::Stopped);
+    let path = temp.root().join("format");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("format 1", "format 2")).unwrap();
+    let newer = Store::open(&temp.root()).err().unwrap();
+    assert_eq!(newer.kind, ErrorKind::Stopped);
+    assert!(Writer::open(&temp.root()).is_err());
+
+    fs::remove_file(&path).unwrap();
+    let lost = Store::open(&temp.root()).err().unwrap();
+    assert_eq!(lost.kind, ErrorKind::Damaged);
+    let before = data_bytes(&temp.root());
+    let refused = Writer::create(&temp.root(), |writer| record(writer, "x", &Vec::new()));
+    assert_eq!(refused.err().unwrap().kind, ErrorKind::Damaged);
+    assert_eq!(data_bytes(&temp.root()), before);
+}
+
+#[test]
+fn an_unfinished_creation_can_be_started_again() {
+    let temp = TempDir::new("unfinished");
+    let failed = Writer::create(&temp.root(), |writer| {
+        record(writer, "never", &small_files("a", 5))?;
+        Err(sourcemanager::Error::stopped("no"))
+    });
+    assert!(failed.is_err());
+    let unfinished = Store::open(&temp.root()).err().unwrap();
+    assert_eq!(unfinished.kind, ErrorKind::Stopped);
+    create(&temp.root(), "init", &Vec::new());
+    let store = Store::open(&temp.root()).unwrap();
+    assert_eq!(history(&store), ["init"]);
+    assert_intact(&store);
+}
+
+#[test]
+fn unsaved_ops_cannot_be_published() {
+    let temp = TempDir::new("unsaved");
+    create(&temp.root(), "init", &Vec::new());
+    let mut writer = Writer::open(&temp.root()).unwrap();
+    assert!(writer.publish(&Id([1; 32])).is_err());
+    assert!(writer.write_journal(&Id([1; 32])).is_err());
+    let published = writer.head().op;
+    assert!(writer.write_journal(&published).is_err());
+    assert!(!temp.root().join("journal").exists());
+}
+
+#[test]
+fn mirrors_copy_only_what_is_new() {
+    let temp = TempDir::new("mirror");
+    let files = varied_files();
+    let first = create(&temp.root(), "init", &files);
+    let target = temp.join("backup/.sm");
+
+    let source = Store::open(&temp.root()).unwrap();
+    let mut mirror = source.mirror_to(&target).unwrap();
+    assert!(mirror.previous().is_none());
+    let mut seen = 0;
+    let copied = mirror
+        .copy(&mut |done, total| {
+            assert!(done > seen && done <= total);
+            seen = done;
+        })
+        .unwrap();
+    assert_eq!(copied + 32, data_bytes(&temp.root()));
+    assert!(Store::open(&target).is_err());
+    assert!(mirror.check(&mut |_, _| {}).unwrap().is_intact());
+    mirror.publish().unwrap();
+    let copy = Store::open(&target).unwrap();
+    assert_holds(&copy, &first, &files);
+    assert_eq!(copy.project(), source.project());
+
+    let more = small_files("more", 300);
+    let before = data_bytes(&temp.root());
+    let second = append(&temp.root(), "more", &more);
+    let grown = data_bytes(&temp.root()) - before;
+    let source = Store::open(&temp.root()).unwrap();
+    let mut mirror = source.mirror_to(&target).unwrap();
+    assert_eq!(mirror.previous().unwrap().op, first);
+    assert_eq!(mirror.copy(&mut |_, _| {}).unwrap(), grown);
+    drop(mirror);
+    assert_eq!(history(&Store::open(&target).unwrap()), ["init"]);
+
+    let mut mirror = source.mirror_to(&target).unwrap();
+    assert!(source.mirror_to(&target).is_err());
+    assert_eq!(mirror.copy(&mut |_, _| {}).unwrap(), grown);
+    assert!(mirror.check(&mut |_, _| {}).unwrap().is_intact());
+    mirror.publish().unwrap();
+    let copy = Store::open(&target).unwrap();
+    assert_holds(&copy, &second, &more);
+    assert_eq!(history(&copy), ["init", "more"]);
+    assert_intact(&copy);
+    let data = "data/000000.dat";
+    assert!(fs::read(temp.root().join(data)).unwrap() == fs::read(target.join(data)).unwrap());
+
+    let mut mirror = source.mirror_to(&target).unwrap();
+    assert_eq!(mirror.copy(&mut |_, _| {}).unwrap(), 0);
+    mirror.publish().unwrap();
+    append(&target, "continued", &small_files("c", 3));
+    assert_eq!(
+        history(&Store::open(&target).unwrap()),
+        ["init", "more", "continued"]
+    );
+}
+
+#[test]
+fn mirrors_never_overwrite_another_history() {
+    let temp = TempDir::new("mirror-refuse");
+    create(&temp.root(), "init", &small_files("a", 5));
+    let target = temp.join("backup/.sm");
+    let source = Store::open(&temp.root()).unwrap();
+    let mut mirror = source.mirror_to(&target).unwrap();
+    mirror.copy(&mut |_, _| {}).unwrap();
+    mirror.publish().unwrap();
+
+    append(&target, "elsewhere", &small_files("b", 5));
+    append(&temp.root(), "here", &small_files("c", 50));
+    let before = data_bytes(&target);
+    let source = Store::open(&temp.root()).unwrap();
+    let diverged = source.mirror_to(&target).err().unwrap();
+    assert_eq!(diverged.kind, ErrorKind::Stopped);
+    assert_eq!(data_bytes(&target), before);
+    assert_eq!(
+        history(&Store::open(&target).unwrap()),
+        ["init", "elsewhere"]
+    );
+
+    let other = temp.join("other/.sm");
+    create(&other, "init", &small_files("a", 5));
+    let foreign = source.mirror_to(&other).err().unwrap();
+    assert_eq!(foreign.kind, ErrorKind::Stopped);
+
+    let fresh = temp.join("fresh/.sm");
+    let mirror = source.mirror_to(&fresh).unwrap();
+    assert!(mirror.publish().is_err());
+    assert!(Store::open(&fresh).is_err());
+}
+
+struct Stream {
+    position: u64,
+    left: u64,
+}
+
+impl Stream {
+    fn new(length: u64) -> Self {
+        Self {
+            position: 0,
+            left: length,
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = buffer.len().min(self.left as usize);
+        let mut filled = 0;
+        while filled < count {
+            let word = Noise::new(self.position / 8 + 1).next().to_le_bytes();
+            let rest = &word[self.position as usize % 8..];
+            let length = rest.len().min(count - filled);
+            buffer[filled..filled + length].copy_from_slice(&rest[..length]);
+            filled += length;
+            self.position += length as u64;
+        }
+
+        self.left -= count as u64;
+        Ok(count)
+    }
+}
+
+#[test]
+#[ignore = "started by memory_does_not_follow_the_file_size"]
+fn memory_child() {
+    let root = child_root();
+    let size = std::env::var("SM_TEST_SIZE").unwrap().parse().unwrap();
+    create(&root, "init", &Vec::new());
+    let writer = Writer::open(&root).unwrap();
+    let mut stream = Stream::new(size);
+    let stored = writer.put_file(&mut stream).unwrap();
+    writer.flush().unwrap();
+    println!("\nwrite={}", win::peak_memory().unwrap());
+    let mut expected = Stream::new(size);
+    let mut scratch = Vec::new();
+    writer
+        .read_file(&stored, &mut |part| {
+            scratch.resize(part.len(), 0);
+            expected.read_exact(&mut scratch)?;
+            assert!(scratch == part);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(expected.left, 0);
+    println!("\nread={}", win::peak_memory().unwrap());
+    assert!(writer.check(&mut |_, _| {}).unwrap().is_intact());
+    println!("\ncheck={}", win::peak_memory().unwrap());
+}
+
+#[test]
+fn memory_does_not_follow_the_file_size() {
+    let peaks = [60u64, 360].map(|megabytes| {
+        let temp = TempDir::new(&format!("memory-{megabytes}"));
+        let output = child("memory_child", &temp.root())
+            .env("SM_TEST_SIZE", (megabytes << 20).to_string())
+            .output()
+            .unwrap();
+        let peaks = ["write=", "read=", "check="].map(|label| printed_number(&output, label));
+        println!("{megabytes}MB: {peaks:?}");
+        peaks
+    });
+    for (small, large) in peaks[0].iter().zip(peaks[1]) {
+        assert!(large < small + small / 2, "{peaks:?}");
+        assert!(large < 200 << 20, "{peaks:?}");
+    }
+}
+
+#[test]
+#[ignore = "started by killing_at_random_moments_loses_nothing"]
+fn endless_writer_child() {
+    let root = child_root();
+    for round in 0..u32::MAX {
+        let mut writer = Writer::open(&root).unwrap();
+        let label = format!("r{}-{round}", std::process::id());
+        let op = record(&writer, &label, &small_files(&label, 30)).unwrap();
+        writer.write_journal(&op).unwrap();
+        writer.publish(&op).unwrap();
+        writer.finish();
+        println!("\npublished={}", writer_sequence(&root));
+    }
+}
+
+fn writer_sequence(root: &std::path::Path) -> u64 {
+    Store::open(root).unwrap().head().sequence
+}
+
+#[test]
+fn killing_at_random_moments_loses_nothing() {
+    let temp = TempDir::new("kill");
+    create(&temp.root(), "init", &small_files("a", 200));
+    let mut noise = Noise::new(11);
+    let mut total = 0;
+    for _ in 0..25 {
+        let mut child = child("endless_writer_child", &temp.root()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(60 + noise.next() % 150));
+        child.kill().unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let promised = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("published=")?.parse::<u64>().ok())
+            .max();
+
+        let store = Store::open(&temp.root()).unwrap();
+        assert!(store.head().sequence >= promised.unwrap_or(total));
+        assert_eq!(history(&store).len() as u64, store.head().sequence);
+        let report = store.check(&mut |_, _| {}).unwrap();
+        assert!(report.damages.is_empty(), "{report:?}");
+        if let JournalState::Interrupted(journal) = *store.journal() {
+            assert!(!history_from(&store, journal.op).is_empty());
+            let mut writer = Writer::open(&temp.root()).unwrap();
+            writer.clear_journal().unwrap();
+        }
+
+        total = store.head().sequence;
+    }
+
+    assert!(total > 25, "{total}");
+}

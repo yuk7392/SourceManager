@@ -1,0 +1,303 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::content::{lock, split};
+use super::files::cut_after;
+use super::head::{Head, Journal, write_head, write_journal};
+use super::index::Entry;
+use super::layout::{
+    Layout, ProjectId, acquire_lock, at, create_dir, format_text, read_format, remove_if_present,
+    remove_tree_if_present, retry, show, write_at,
+};
+use super::object::{Id, Kind, Object, Ref};
+use super::record::{Packed, Position, file_header};
+use super::{Attempt, JournalState, Store, failpoint};
+use crate::{Error, Result, win};
+
+pub struct Writer {
+    store: Store,
+    session_start: Position,
+    known_intact: Mutex<HashSet<Id>>,
+    tmp_prefix: u32,
+    tmp_count: AtomicU64,
+    _lock: File,
+}
+
+impl Deref for Writer {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl Writer {
+    pub fn create(root: &Path, first_op: impl FnOnce(&Writer) -> Result<Id>) -> Result<Self> {
+        let layout = Layout::new(root)?;
+        let mut project = ProjectId::default();
+        win::fill_random(&mut project)?;
+        let lock = begin_new(&layout, &project)?;
+        let store =
+            Store::load_unpublished(layout.clone(), project, Head::UNPUBLISHED, Position::START)?;
+        let mut writer = Self::around(store, lock)?;
+        let op = first_op(&writer)?;
+        writer.publish(&op)?;
+        finish_new(&layout)?;
+        Ok(writer)
+    }
+
+    pub fn open(root: &Path) -> Result<Self> {
+        let layout = Layout::new(root)?;
+        let project = read_format(&layout)?;
+        let lock = acquire_lock(&layout)?;
+        let store = Store::load(layout.clone(), project, true)?;
+        if store.journal == JournalState::Damaged {
+            return Err(Error::damaged(format!(
+                "작업 일지(journal)가 손상되어 멈췄습니다: {}",
+                show(&layout.journal())
+            )));
+        }
+
+        if store.journal == JournalState::Clean {
+            let path = layout.journal();
+            remove_if_present(&path).map_err(at(&path))?;
+        }
+
+        for dir in [layout.index_dir(), layout.tmp_dir()] {
+            create_dir(&dir)?;
+        }
+
+        store.index.delete_unused_files();
+        cut_after(&layout, lock_end(&store))?;
+        empty_dir(&layout.tmp_dir());
+        Self::around(store, lock)
+    }
+
+    fn around(store: Store, lock: File) -> Result<Self> {
+        let mut prefix = [0; 4];
+        win::fill_random(&mut prefix)?;
+        Ok(Self {
+            session_start: lock_end(&store),
+            store,
+            known_intact: Mutex::default(),
+            tmp_prefix: u32::from_le_bytes(prefix),
+            tmp_count: AtomicU64::new(0),
+            _lock: lock,
+        })
+    }
+
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.store.layout.tmp_dir()
+    }
+
+    pub fn new_tmp_path(&self) -> PathBuf {
+        let number = self.tmp_count.fetch_add(1, Ordering::Relaxed);
+        self.tmp_dir()
+            .join(format!("{:08x}-{number}", self.tmp_prefix))
+    }
+
+    pub fn put<T: Object>(&self, object: &T) -> Result<Id> {
+        self.put_payload(T::KIND, &object.encode()?)
+    }
+
+    pub fn put_file(&self, reader: &mut dyn Read) -> Result<Ref> {
+        split(reader, &|kind, payload| self.put_payload(kind, payload))
+    }
+
+    fn put_payload(&self, kind: Kind, payload: &[u8]) -> Result<Id> {
+        let id = Id::of(kind, payload);
+        if self.is_stored_intact(&id) {
+            return Ok(id);
+        }
+
+        let packed = Packed::new(kind, id, payload)
+            .ok_or_else(|| Error::stopped("한 번에 저장할 수 있는 크기(4GB)를 넘었습니다."))?;
+        let mut appender = lock(&self.store.appender);
+        if !self.is_stored_in_this_session(&id) {
+            let position = appender.append(&packed)?;
+            self.store.index.insert(Entry::of(&packed.header, position));
+        }
+
+        Ok(id)
+    }
+
+    fn is_stored_in_this_session(&self, id: &Id) -> bool {
+        self.store
+            .index
+            .find_recent(id)
+            .is_some_and(|entry| entry.position >= self.session_start)
+    }
+
+    fn is_stored_intact(&self, id: &Id) -> bool {
+        if self.is_stored_in_this_session(id) || lock(&self.known_intact).contains(id) {
+            return true;
+        }
+
+        let is_intact = matches!(self.store.try_read(id), Ok(Attempt::Read(..)));
+        if is_intact {
+            lock(&self.known_intact).insert(*id);
+        }
+
+        is_intact
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        lock(&self.store.appender).flush()
+    }
+
+    fn flushed_end_with(&self, op: &Id) -> Result<Position> {
+        let is_op = matches!(self.store.index.find(op), Ok(Some(entry)) if entry.kind == Kind::Op);
+        if !is_op {
+            return Err(Error::stopped(format!(
+                "저장하지 않은 작업 기록은 공개할 수 없습니다: {}",
+                op.short()
+            )));
+        }
+
+        let mut appender = lock(&self.store.appender);
+        appender.flush()?;
+        Ok(appender.end())
+    }
+
+    pub fn write_journal(&mut self, op: &Id) -> Result<()> {
+        let journal = Journal {
+            op: *op,
+            end: self.flushed_end_with(op)?,
+        };
+        if journal.is_finished(&self.store.head) {
+            return Err(Error::stopped(format!(
+                "이미 공개한 작업 기록으로는 작업 일지를 쓸 수 없습니다: {}",
+                op.short()
+            )));
+        }
+
+        let temporary = self.new_tmp_path();
+        write_journal(&self.store.layout, &self.store.project, &temporary, journal)?;
+        self.store.journal = JournalState::Running(journal);
+        Ok(())
+    }
+
+    pub fn publish(&mut self, op: &Id) -> Result<()> {
+        let head = Head {
+            sequence: self.store.head.sequence + 1,
+            end: self.flushed_end_with(op)?,
+            op: *op,
+        };
+        write_head(&self.store.layout, &self.store.project, head)?;
+        self.store.head = head;
+        Ok(())
+    }
+
+    pub fn clear_journal(&mut self) -> Result<()> {
+        let journal = match self.store.journal {
+            JournalState::Running(journal) | JournalState::Interrupted(journal) => journal,
+            JournalState::Clean | JournalState::Damaged => return Ok(()),
+        };
+        failpoint::hit(failpoint::JOURNAL_BEFORE_DELETE);
+        let path = self.store.layout.journal();
+        remove_if_present(&path).map_err(at(&path))?;
+        if !journal.is_finished(&self.store.head) {
+            let _ = win::flush_dir(self.store.layout.root());
+        }
+
+        failpoint::hit(failpoint::JOURNAL_AFTER_DELETE);
+        self.store.journal = JournalState::Clean;
+        Ok(())
+    }
+
+    pub fn save_index(&self) {
+        self.store.index.save(self.store.head.end);
+    }
+
+    pub fn finish(mut self) {
+        let is_finished = match self.store.journal {
+            JournalState::Running(journal) | JournalState::Interrupted(journal) => {
+                journal.is_finished(&self.store.head)
+            }
+            JournalState::Clean | JournalState::Damaged => false,
+        };
+        if is_finished {
+            let _ = self.clear_journal();
+        }
+
+        self.save_index();
+    }
+}
+
+fn lock_end(store: &Store) -> Position {
+    lock(&store.appender).end()
+}
+
+fn empty_dir(dir: &Path) {
+    for item in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = item.path();
+        let _ = match item.file_type() {
+            Ok(kind) if kind.is_dir() => remove_tree_if_present(&path),
+            _ => remove_if_present(&path),
+        };
+    }
+}
+
+pub fn begin_new(layout: &Layout, project: &ProjectId) -> Result<File> {
+    let already_exists = || {
+        Error::stopped(format!(
+            "이미 SourceManager 기록이 있습니다: {}",
+            show(layout.root())
+        ))
+    };
+    if layout.format().exists() {
+        return Err(already_exists());
+    }
+
+    create_dir(layout.root())?;
+    win::set_attributes(layout.root(), win::ATTRIBUTE_HIDDEN).map_err(at(layout.root()))?;
+    let lock = acquire_lock(layout)?;
+    if layout.format().exists() {
+        return Err(already_exists());
+    }
+
+    let [first_head, second_head] = layout.heads();
+    let holds_data = first_head.exists() || second_head.exists() || layout.data_dir().exists();
+    if holds_data && !layout.unfinished_format().exists() {
+        return Err(Error::damaged(format!(
+            "format 파일만 없는 기록이 있어 새로 만들지 않았습니다: {}",
+            show(layout.root())
+        )));
+    }
+
+    for path in [first_head, second_head, layout.journal(), layout.cache()] {
+        remove_if_present(&path).map_err(at(&path))?;
+    }
+
+    for path in [layout.data_dir(), layout.index_dir()] {
+        remove_tree_if_present(&path).map_err(at(&path))?;
+    }
+
+    create_dir(&layout.tmp_dir())?;
+    write_new(&layout.unfinished_format(), format_text(project).as_bytes())?;
+    create_dir(&layout.data_dir())?;
+    create_dir(&layout.index_dir())?;
+    write_new(&layout.data_file(0), &file_header(0, project))?;
+    Ok(lock)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    remove_if_present(path).map_err(at(path))?;
+    let file = win::create_for_move(path).map_err(at(path))?;
+    write_at(&file, 0, bytes).map_err(at(path))?;
+    win::flush_file(&file).map_err(at(path))
+}
+
+pub fn finish_new(layout: &Layout) -> Result<()> {
+    let target = layout.format();
+    let source = layout.unfinished_format();
+    let file = retry(|| win::open_for_move(&source)).map_err(at(&source))?;
+    retry(|| win::rename_open_file(&file, &target, false)).map_err(at(&target))?;
+    let _ = win::flush_dir(layout.root());
+    Ok(())
+}
