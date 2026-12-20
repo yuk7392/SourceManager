@@ -7,7 +7,7 @@ use crate::store::{
 };
 use crate::work::{
     Folder, FolderGoals, Held, Listing, Opened, Place, Step, Surroundings, Survey, Surveying,
-    Unreadable, WorkFile, load_cache, pack_cache, read_stable,
+    Unreadable, WorkFile, list_lines, load_cache, pack_cache, read_stable,
 };
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
@@ -420,16 +420,10 @@ pub fn refuse_unreadable<'a>(
     folder: &Folder,
     unreadable: impl IntoIterator<Item = &'a Unreadable>,
 ) -> Result<()> {
-    let list: String = unreadable
-        .into_iter()
-        .map(|unreadable| {
-            format!(
-                "\n  {}: {}",
-                folder.show(&unreadable.path),
-                unreadable.reason
-            )
-        })
-        .collect();
+    let list = list_lines(unreadable.into_iter().map(|unreadable| {
+        let path = folder.show(&unreadable.path);
+        format!("{path}: {}", unreadable.reason)
+    }));
     if list.is_empty() {
         return Ok(());
     }

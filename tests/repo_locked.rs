@@ -574,3 +574,34 @@ fn a_backup_names_the_files_it_could_not_compare() {
     let outcome = backup();
     assert_eq!((outcome.unsaved_changes, outcome.unreadable.len()), (2, 0));
 }
+
+#[test]
+fn a_long_list_of_files_is_cut_short() {
+    let place = two_branches("locked-many");
+    let names: Vec<String> = (0..12).map(|index| format!("dir/{index:02}")).collect();
+    let mut locks: Vec<File> = names
+        .iter()
+        .map(|name| open_sharing(&place, name, SHARE_READ))
+        .collect();
+    let refused = |count: usize| {
+        let refused = place.repo().switch("b", false).unwrap_err().message;
+        assert_eq!(refused.matches("\n  dir/").count(), count, "{refused}");
+        refused
+    };
+    assert!(refused(10).contains("dir/09\n  그 밖에 2개\n"));
+    locks.truncate(10);
+    assert!(!refused(10).contains("그 밖에"));
+    drop(locks);
+    for name in &names {
+        place.write(name, "changed");
+    }
+
+    let locks: Vec<File> = names
+        .iter()
+        .map(|name| open_sharing(&place, name, 0))
+        .collect();
+    let refused = place.try_commit("안 됨").unwrap_err().message;
+    assert_eq!(refused.matches("\n  dir/").count(), 10, "{refused}");
+    assert!(refused.ends_with("\n  그 밖에 2개"), "{refused}");
+    drop(locks);
+}

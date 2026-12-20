@@ -44,10 +44,7 @@ impl Folder {
     }
 
     pub fn list<'a>(&self, paths: impl IntoIterator<Item = &'a WPath>) -> String {
-        let paths = paths.into_iter();
-        paths
-            .map(|path| format!("\n  {}", self.show(path)))
-            .collect()
+        list_lines(paths.into_iter().map(|path| self.show(path)))
     }
 
     pub fn root(&self) -> &Path {
@@ -86,6 +83,27 @@ pub fn now() -> i64 {
 
 pub fn unix_ms(file_time: i64) -> i64 {
     (file_time - UNIX_EPOCH_FILE_TIME).div_euclid(10_000)
+}
+
+pub fn list_lines(lines: impl Iterator<Item = String>) -> String {
+    const MOST_LISTED: usize = 10;
+
+    let mut text = String::new();
+    let mut unlisted = 0;
+    for (index, line) in lines.enumerate() {
+        if index < MOST_LISTED {
+            text.push_str("\n  ");
+            text.push_str(&line);
+        } else {
+            unlisted += 1;
+        }
+    }
+
+    if unlisted > 0 {
+        text.push_str(&format!("\n  그 밖에 {unlisted}개"));
+    }
+
+    text
 }
 
 pub fn is_reserved_name(name: &[u8]) -> bool {
