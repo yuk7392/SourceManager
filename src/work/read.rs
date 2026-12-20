@@ -38,7 +38,7 @@ pub type Digest<'a> = &'a (dyn Fn(&mut dyn Read) -> Result<Ref> + Sync);
 pub fn is_gone(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(win::ERROR_FILE_NOT_FOUND | win::ERROR_PATH_NOT_FOUND)
+        Some(win::ERROR_FILE_NOT_FOUND | win::ERROR_PATH_NOT_FOUND | win::ERROR_DIRECTORY)
     )
 }
 

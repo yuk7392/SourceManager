@@ -75,6 +75,15 @@ pub fn is_link(attributes: u32, reparse_tag: u32) -> bool {
         && (reparse_tag & NAME_SURROGATE != 0 || SOCKETS_AND_DEVICES.contains(&reparse_tag))
 }
 
+pub fn stat_in(entry: &DirEntry) -> Stat {
+    Stat {
+        size: entry.size,
+        write_time: entry.write_time,
+        change_time: entry.change_time,
+        file_id: entry.file_id,
+    }
+}
+
 struct Job {
     dir: WPath,
     path: PathBuf,
@@ -267,12 +276,7 @@ impl Walk<'_> {
                 } else {
                     found.files.push(ScannedFile {
                         path,
-                        stat: Stat {
-                            size: entry.size,
-                            write_time: entry.write_time,
-                            change_time: entry.change_time,
-                            file_id: entry.file_id,
-                        },
+                        stat: stat_in(&entry),
                         attributes: entry.attributes & KEPT_ATTRIBUTES,
                     });
                 }

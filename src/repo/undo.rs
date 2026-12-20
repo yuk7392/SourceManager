@@ -1,0 +1,292 @@
+use std::collections::{HashMap, HashSet};
+
+use super::transaction::{Tops, Transaction};
+use super::{Reading, Repo, timestamp};
+use crate::store::{FileChange, FileValue, Id, Op, OpKind, Ref, Store, Timestamp, Writer};
+use crate::work::{Step, WorkFile, list_paths};
+use crate::wpath::WPath;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoEntry {
+    pub id: Id,
+    pub command: String,
+    pub message: String,
+    pub time: Timestamp,
+    pub files: usize,
+    pub is_redo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOutcome {
+    pub entry: UndoEntry,
+    pub files: usize,
+    pub was_interrupted: bool,
+}
+
+struct Reversal {
+    target_id: Id,
+    target: Op,
+    kind: OpKind,
+    redo_below: Id,
+    later: Vec<Op>,
+}
+
+impl Repo {
+    pub fn undo(&self, force: bool) -> Result<UndoOutcome> {
+        let transaction = self.begin_anyway()?;
+        if let Some(op) = transaction.interrupted() {
+            let reversal = find_interrupted(&transaction, op)?;
+            return reverse(transaction, op, &reversal, force);
+        }
+
+        let (head_id, head) = transaction.head_op();
+        let tops = Tops::after(head_id, head);
+        let nothing = || Error::stopped("취소할 명령이 없습니다.");
+        if tops.undo.is_none() {
+            return Err(nothing());
+        }
+
+        let target: Op = transaction.writer().read(&tops.undo)?;
+        if target.state_before.is_none() {
+            return Err(nothing());
+        }
+
+        let reversal = Reversal {
+            target_id: tops.undo,
+            target,
+            kind: OpKind::Undo,
+            redo_below: tops.redo,
+            later: Vec::new(),
+        };
+        reverse(transaction, head_id, &reversal, force)
+    }
+
+    pub fn redo(&self, force: bool) -> Result<UndoOutcome> {
+        let transaction = self.begin()?;
+        let (head_id, head) = transaction.head_op();
+        let tops = Tops::after(head_id, head);
+        if tops.redo.is_none() {
+            return Err(Error::stopped("되살릴 명령이 없습니다."));
+        }
+
+        let target: Op = transaction.writer().read(&tops.redo)?;
+        let reversal = Reversal {
+            target_id: tops.redo,
+            redo_below: target.redo_below,
+            target,
+            kind: OpKind::Redo,
+            later: Vec::new(),
+        };
+        reverse(transaction, head_id, &reversal, force)
+    }
+
+    pub fn undo_list(&self, limit: usize) -> Result<Vec<UndoEntry>> {
+        let reading = self.read()?;
+        let mut next = Tops::after(reading.op_id, &reading.op).undo;
+        let mut entries = Vec::new();
+        while entries.len() < limit && !next.is_none() {
+            let op: Op = reading.store.read(&next)?;
+            if op.state_before.is_none() {
+                break;
+            }
+
+            entries.push(entry_of(&reading.store, next, &op)?);
+            next = op.below;
+        }
+
+        Ok(entries)
+    }
+
+    pub fn redo_list(&self, limit: usize) -> Result<Vec<UndoEntry>> {
+        let Reading {
+            store, op_id, op, ..
+        } = self.read()?;
+        let mut next = Tops::after(op_id, &op).redo;
+        let mut entries = Vec::new();
+        while entries.len() < limit && !next.is_none() {
+            let undo: Op = store.read(&next)?;
+            let undone: Op = store.read(&undo.target)?;
+            entries.push(entry_of(&store, undo.target, &undone)?);
+            next = undo.redo_below;
+        }
+
+        Ok(entries)
+    }
+
+    fn begin_anyway(&self) -> Result<Transaction> {
+        Transaction::begin_anyway(self.folder()?, Writer::open(&self.store_root())?)
+    }
+}
+
+pub fn entry_of(store: &Store, id: Id, op: &Op) -> Result<UndoEntry> {
+    let mut original = op.clone();
+    while original.kind != OpKind::Normal {
+        original = store.read(&original.target)?;
+    }
+
+    Ok(UndoEntry {
+        id,
+        command: original.command,
+        message: original.message,
+        time: op.time,
+        files: op.changes.len(),
+        is_redo: op.kind == OpKind::Redo,
+    })
+}
+
+pub fn first_interrupted(store: &Store, last: Id) -> Result<(Id, Op, Vec<Op>)> {
+    let mut later = Vec::new();
+    let mut id = last;
+    let mut op: Op = store.read(&id)?;
+    while op.previous != store.head().op {
+        if op.previous.is_none() {
+            return Err(Error::damaged(
+                "끊긴 명령이 지금 기록에 이어지지 않아 되돌릴 수 없습니다.",
+            ));
+        }
+
+        id = op.previous;
+        let earlier = store.read(&id)?;
+        later.push(std::mem::replace(&mut op, earlier));
+    }
+
+    Ok((id, op, later))
+}
+
+fn find_interrupted(transaction: &Transaction, last: Id) -> Result<Reversal> {
+    let (target_id, target, later) = first_interrupted(transaction.writer(), last)?;
+    let kind = match target.kind {
+        OpKind::Normal | OpKind::Redo => OpKind::Undo,
+        OpKind::Undo => OpKind::Redo,
+    };
+    Ok(Reversal {
+        redo_below: target.redo_below,
+        target_id,
+        target,
+        kind,
+        later,
+    })
+}
+
+fn is_same_content(file: Option<&WorkFile>, value: Option<&FileValue>) -> bool {
+    file.and_then(|file| file.content) == value.map(|value| value.content)
+}
+
+fn value_of(file: &WorkFile) -> Option<FileValue> {
+    Some(FileValue {
+        content: file.content?,
+        attributes: file.attributes,
+    })
+}
+
+fn reverse(
+    transaction: Transaction,
+    previous: Id,
+    reversal: &Reversal,
+    force: bool,
+) -> Result<UndoOutcome> {
+    let target = &reversal.target;
+    let was_interrupted = transaction.interrupted().is_some();
+    let later: Vec<HashMap<&WPath, Option<FileValue>>> = reversal
+        .later
+        .iter()
+        .map(|op| {
+            let befores = op.changes.iter();
+            befores
+                .map(|change| (&change.path, change.before))
+                .collect()
+        })
+        .collect();
+    let stored: HashSet<Ref> = std::iter::once(target)
+        .chain(&reversal.later)
+        .flat_map(|op| &op.changes)
+        .flat_map(|change| [change.before, change.after])
+        .flatten()
+        .map(|value| value.content)
+        .collect();
+    let paths: Vec<WPath> = target
+        .changes
+        .iter()
+        .map(|change| change.path.clone())
+        .collect();
+    let listing = transaction.cached_listing();
+    let files = transaction.files_at(&paths, &stored, listing.as_ref())?;
+
+    let mut steps = Vec::new();
+    let mut changes = Vec::new();
+    let mut edited = Vec::new();
+    for (change, file) in target.changes.iter().zip(files) {
+        let goal = change.before;
+        let is_at_goal = is_same_content(file.as_ref(), goal.as_ref());
+        let earlier_befores = || later.iter().filter_map(|befores| befores.get(&change.path));
+        let is_expected = is_same_content(file.as_ref(), change.after.as_ref());
+        let is_left_by_interruption = was_interrupted
+            && (is_at_goal
+                || file.is_none() && goal.is_some() && change.after.is_some()
+                || earlier_befores().any(|value| is_same_content(file.as_ref(), value.as_ref())));
+        if !is_at_goal && !is_expected && !is_left_by_interruption {
+            edited.push(&change.path);
+        }
+
+        let actual = file.as_ref().and_then(value_of);
+        if actual != goal {
+            steps.push(Step {
+                path: change.path.clone(),
+                before: file,
+                after: goal,
+            });
+        }
+
+        let before = if was_interrupted && (is_expected || is_left_by_interruption) {
+            earlier_befores().next().copied().unwrap_or(change.after)
+        } else {
+            actual
+        };
+        if before != goal {
+            changes.push(FileChange {
+                path: change.path.clone(),
+                before,
+                after: goal,
+            });
+        }
+    }
+
+    if !edited.is_empty() && !force {
+        let (doing, command) = match reversal.kind {
+            OpKind::Redo if !was_interrupted => ("되살리면", "sm redo --force"),
+            _ => ("취소하면", "sm undo --force"),
+        };
+        return Err(Error::stopped(format!(
+            "그 명령이 바꾼 파일을 그 뒤에 또 고쳐서 멈췄습니다. {doing} 아래 파일의 지금 내용이 \
+             밀려납니다.{}\n그래도 진행하려면 `{command}`를 실행하세요.",
+            list_paths(edited)
+        )));
+    }
+
+    let entry = entry_of(transaction.writer(), reversal.target_id, target)?;
+    let command = match reversal.kind {
+        OpKind::Redo => "redo",
+        _ => "undo",
+    };
+    let op = Op {
+        previous,
+        kind: reversal.kind,
+        time: timestamp()?,
+        command: command.to_owned(),
+        message: entry.message.clone(),
+        state_before: target.state_after,
+        state_after: target.state_before,
+        target: reversal.target_id,
+        below: target.below,
+        redo_below: reversal.redo_below,
+        changes,
+    };
+    let files = steps.len();
+    transaction.carry_out(&op, steps, listing)?;
+    Ok(UndoOutcome {
+        entry,
+        files,
+        was_interrupted,
+    })
+}

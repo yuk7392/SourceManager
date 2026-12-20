@@ -23,16 +23,15 @@ enum Look {
 }
 
 impl Survey {
-    pub fn take(folder: &Folder, store: &Store, tree: Id, also_tracked: Id) -> Result<Self> {
+    pub fn take(folder: &Folder, store: &Store, tree: Id, also_tracked: &[Id]) -> Result<Self> {
         let cached = load_cache(folder, store.project(), &store.cache_path());
         let mut has_news = cached.as_ref().is_none_or(|listing| listing.tree != tree);
         let mut listing = cached.unwrap_or_else(Listing::empty);
         listing.move_to(store, tree)?;
-        let others = if also_tracked.is_none() {
-            Vec::new()
-        } else {
-            list_files(store, also_tracked)?
-        };
+        let mut others = Vec::new();
+        for &other in also_tracked.iter().filter(|other| !other.is_none()) {
+            others.append(&mut list_files(store, other)?);
+        }
 
         let tracked = TrackedNames::new(|| {
             let heads = listing.entries.iter().filter(|entry| entry.head.is_some());

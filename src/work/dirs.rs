@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::folder::Folder;
+use super::folder::{Folder, KEPT_ATTRIBUTES};
+use super::listing::Stat;
 use super::read::is_gone;
-use super::scan::is_link;
+use super::scan::{is_link, stat_in};
 use crate::store::parallel_map;
 use crate::win::{self, DirBuffer, DirEntry};
 use crate::wpath::{self, WPath};
@@ -94,8 +95,18 @@ impl<'a> Surroundings<'a> {
         Ok(place)
     }
 
-    pub fn has_file(&mut self, path: &WPath) -> Result<bool> {
-        Ok(matches!(self.look(path)?, Place::File(actual) if actual == *path))
+    pub fn file(&mut self, path: &WPath) -> Result<Option<(Stat, u32)>> {
+        if !matches!(self.look(path)?, Place::File(actual) if actual == *path) {
+            return Ok(None);
+        }
+
+        let dir = path.parent().unwrap_or_default();
+        let candidates = self.names(&dir)?.get(&wpath::fold(path.name()));
+        let entry = candidates
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.name == path.name());
+        Ok(entry.map(|entry| (stat_in(entry), entry.attributes & KEPT_ATTRIBUTES)))
     }
 
     pub fn files_inside(&mut self, dir: &WPath) -> Result<Vec<WPath>> {

@@ -1,0 +1,122 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Component, Path, Prefix};
+
+use crate::win::show_path;
+use crate::wpath::{self, WPath};
+use crate::{Error, ErrorKind, Result};
+
+#[derive(Clone)]
+struct Parts {
+    volume: Vec<u16>,
+    names: Vec<Vec<u8>>,
+}
+
+fn encode(text: &OsStr) -> Vec<u8> {
+    wpath::from_wide(&text.encode_wide().collect::<Vec<_>>())
+}
+
+fn volume_of(prefix: Prefix) -> Vec<u16> {
+    let text = match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            vec![letter.to_ascii_uppercase(), b':']
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            [b"//", encode(server).as_slice(), b"/", &encode(share)].concat()
+        }
+        Prefix::Verbatim(name) | Prefix::DeviceNS(name) => encode(name),
+    };
+    wpath::fold(&text)
+}
+
+fn walk(mut parts: Parts, path: &Path) -> Option<Parts> {
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                let volume = volume_of(prefix.kind());
+                if volume != parts.volume {
+                    parts.names.clear();
+                }
+
+                parts.volume = volume;
+            }
+            Component::RootDir => parts.names.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.names.pop()?;
+            }
+            Component::Normal(name) => parts.names.push(encode(name)),
+        }
+    }
+
+    Some(parts)
+}
+
+pub fn inside(roots: &[&Path], start: &Path, typed: &Path) -> Result<WPath> {
+    let nowhere = Parts {
+        volume: Vec::new(),
+        names: Vec::new(),
+    };
+    let outside = || {
+        Error::new(
+            ErrorKind::Usage,
+            format!("프로젝트 폴더 안의 경로가 아닙니다: {}", show_path(typed)),
+        )
+    };
+    let start = walk(nowhere.clone(), start).ok_or_else(outside)?;
+    let target = walk(start, typed).ok_or_else(outside)?;
+    for root in roots {
+        let root = walk(nowhere.clone(), root).ok_or_else(outside)?;
+        let is_inside = root.volume == target.volume
+            && target.names.len() >= root.names.len()
+            && root
+                .names
+                .iter()
+                .zip(&target.names)
+                .all(|(left, right)| left == right || wpath::fold(left) == wpath::fold(right));
+        if !is_inside {
+            continue;
+        }
+
+        let mut path = WPath::root();
+        for name in &target.names[root.names.len()..] {
+            path = path.join(name).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Usage,
+                    format!("파일 이름으로 쓸 수 없는 경로입니다: {}", show_path(typed)),
+                )
+            })?;
+        }
+
+        return Ok(path);
+    }
+
+    Err(outside())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(start: &str, typed: &str) -> Option<String> {
+        let roots = [Path::new(r"C:\Work\Pro"), Path::new(r"\\?\D:\real.")];
+        inside(&roots, Path::new(start), Path::new(typed))
+            .ok()
+            .map(|path| path.to_string())
+    }
+
+    #[test]
+    fn typed_paths_become_project_paths() {
+        let start = r"c:\work\pro\src";
+        assert_eq!(resolve(start, "a.txt").unwrap(), "src/a.txt");
+        assert_eq!(resolve(start, r".\x\..\b.").unwrap(), "src/b.");
+        assert_eq!(resolve(start, "..").unwrap(), "");
+        assert_eq!(resolve(start, r"C:\WORK\PRO\가\나").unwrap(), "가/나");
+        assert_eq!(resolve(start, r"D:\real.\q").unwrap(), "q");
+        assert_eq!(resolve(start, r"\work\pro\q").unwrap(), "q");
+        assert_eq!(resolve(start, r"..\..\other"), None);
+        assert_eq!(resolve(start, r"C:\Work\Project"), None);
+        assert_eq!(resolve(start, "a:b"), None);
+        assert_eq!(resolve(start, r"..\..\..\..\.."), None);
+    }
+}

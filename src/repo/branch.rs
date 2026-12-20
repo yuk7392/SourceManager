@@ -1,0 +1,155 @@
+use super::history::ancestors;
+use super::names::{check_branch_name, find_commit, is_same};
+use super::transaction::Plan;
+use super::{Repo, find_branch, head_commit, no_such_branch, tree_of};
+use crate::store::{Branch, Commit, Id, State};
+use crate::work::diff_trees;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub id: Id,
+    pub commit: Option<Commit>,
+    pub is_current: bool,
+    pub shelved_changes: usize,
+}
+
+impl Repo {
+    pub fn branches(&self) -> Result<Vec<BranchInfo>> {
+        let reading = self.read()?;
+        let store = &reading.store;
+        let describe = |branch: &Branch| {
+            let commit: Option<Commit> = if branch.commit.is_none() {
+                None
+            } else {
+                Some(store.read(&branch.commit)?)
+            };
+            let shelved_changes = if branch.shelf.is_none() {
+                0
+            } else {
+                let tree = commit.as_ref().map_or(Id::NONE, |commit| commit.tree);
+                diff_trees(store, tree, branch.shelf)?.len()
+            };
+            Ok(BranchInfo {
+                name: branch.name.clone(),
+                id: branch.commit,
+                commit,
+                is_current: branch.name == reading.state.current,
+                shelved_changes,
+            })
+        };
+        reading.state.branches.iter().map(describe).collect()
+    }
+
+    pub fn create_branch(&self, name: &str, at: Option<&str>) -> Result<Id> {
+        let transaction = self.begin()?;
+        let mut state = transaction.state().clone();
+        check_branch_name(&state, name)?;
+        let commit = find_commit(transaction.writer(), &state, at.unwrap_or("HEAD"))?;
+        add_branch(&mut state, name, commit);
+        transaction.commit(Plan {
+            command: "branch".to_owned(),
+            message: format!("{name} 만들기"),
+            state,
+            steps: Vec::new(),
+            listing: None,
+        })?;
+        Ok(commit)
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<Id> {
+        let transaction = self.begin()?;
+        let store = transaction.writer();
+        let mut state = transaction.state().clone();
+        let branch = find_branch(&state, name)
+            .ok_or_else(|| no_such_branch(name))?
+            .clone();
+        if is_same(&branch.name, &state.current) {
+            return Err(Error::stopped(format!(
+                "지금 쓰고 있는 브랜치는 지울 수 없습니다: {}\n\
+                 `sm switch <브랜치>`로 다른 브랜치로 옮긴 뒤 지우세요.",
+                branch.name
+            )));
+        }
+
+        state.branches.retain(|other| other.name != branch.name);
+        if !force {
+            let kept = ancestors(store, state.branches.iter().map(|other| other.commit))?;
+            let lost = ancestors(store, [branch.commit])?
+                .keys()
+                .filter(|id| !kept.contains_key(id))
+                .count();
+            let mut reasons = Vec::new();
+            if lost > 0 {
+                reasons.push(format!("다른 브랜치에 합치지 않은 commit {lost}개"));
+            }
+
+            if !branch.shelf.is_none() {
+                let tree = tree_of(store, branch.commit)?;
+                let count = diff_trees(store, tree, branch.shelf)?.len();
+                reasons.push(format!("보관된 변경 {count}개"));
+            }
+
+            if !reasons.is_empty() {
+                return Err(Error::stopped(format!(
+                    "{} 브랜치에 {}가 있어 지우지 않았습니다.\n\
+                     그래도 지우려면 `sm branch -D {}`를 실행하세요.",
+                    branch.name,
+                    reasons.join("와 "),
+                    branch.name
+                )));
+            }
+        }
+
+        transaction.commit(Plan {
+            command: "branch".to_owned(),
+            message: format!("{} 지우기", branch.name),
+            state,
+            steps: Vec::new(),
+            listing: None,
+        })?;
+        Ok(branch.commit)
+    }
+
+    pub fn switch_to_new(&self, name: &str) -> Result<()> {
+        let transaction = self.begin()?;
+        let mut state = transaction.state().clone();
+        refuse_during_merge(&state, "브랜치를 옮길")?;
+        check_branch_name(&state, name)?;
+        let commit = head_commit(&state)?;
+        add_branch(&mut state, name, commit);
+        let message = format!("{} → {name} (새 브랜치)", state.current);
+        state.current = name.to_owned();
+        transaction.commit(Plan {
+            command: "switch".to_owned(),
+            message,
+            state,
+            steps: Vec::new(),
+            listing: None,
+        })?;
+        Ok(())
+    }
+}
+
+pub fn refuse_during_merge(state: &State, doing: &str) -> Result<()> {
+    if state.merge.is_none() {
+        return Ok(());
+    }
+
+    Err(Error::stopped(format!(
+        "병합하는 중에는 {doing} 수 없습니다.\n\
+         병합을 끝내려면 `sm commit -m \"설명\"`, 그만두려면 `sm undo`를 실행하세요."
+    )))
+}
+
+fn add_branch(state: &mut State, name: &str, commit: Id) {
+    state.branches.push(Branch {
+        name: name.to_owned(),
+        commit,
+        shelf: Id::NONE,
+    });
+    state
+        .branches
+        .sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+}

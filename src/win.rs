@@ -34,6 +34,7 @@ pub const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
 pub const ERROR_FILE_NOT_FOUND: i32 = 2;
 pub const ERROR_PATH_NOT_FOUND: i32 = 3;
+pub const ERROR_DIRECTORY: i32 = 267;
 pub const ERROR_ACCESS_DENIED: i32 = 5;
 pub const ERROR_WRITE_PROTECT: i32 = 19;
 pub const ERROR_NOT_READY: i32 = 21;

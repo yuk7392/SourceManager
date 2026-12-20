@@ -66,6 +66,10 @@ pub fn now() -> i64 {
     UNIX_EPOCH_FILE_TIME + (since_1970.as_nanos() / 100) as i64
 }
 
+pub fn unix_ms(file_time: i64) -> i64 {
+    (file_time - UNIX_EPOCH_FILE_TIME).div_euclid(10_000)
+}
+
 pub fn is_reserved_name(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b".sm") || name.eq_ignore_ascii_case(b".git")
 }
