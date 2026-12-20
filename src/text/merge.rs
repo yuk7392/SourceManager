@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::decode::{Encoding, detect};
+use super::decode::{Encoding, UTF8_BOM, detect};
 use super::diff::{Change, Goal, find_changes, has_words, split_lines};
 use crate::win::{self, CODE_PAGE_KOREAN};
 
@@ -44,6 +44,35 @@ pub fn merge_lines(
     }
 
     Merged { content, conflicts }
+}
+
+pub fn conflict_marker_lines(data: &[u8]) -> Vec<usize> {
+    let text = data.strip_prefix(UTF8_BOM).unwrap_or(data);
+    let mut found = Vec::new();
+    let mut is_open = false;
+    let mut last_rule = None;
+
+    for (index, line) in split_lines(text).into_iter().enumerate() {
+        let number = index + 1;
+
+        if is_marker(line, OURS_FOLLOW) {
+            found.push(number);
+            is_open = true;
+            last_rule = None;
+        } else if is_marker(line, THEIRS_FOLLOW) {
+            if is_open {
+                found.push(number);
+            } else {
+                last_rule = Some(number);
+            }
+        } else if is_marker(line, CONFLICT_ENDS) {
+            found.extend(last_rule.take());
+            found.push(number);
+            is_open = false;
+        }
+    }
+
+    found
 }
 
 struct Labels<'a> {
@@ -305,6 +334,11 @@ fn append_marker(content: &mut Vec<u8>, marker: &[u8], label: &[u8], newline: &[
     content.extend_from_slice(newline);
 }
 
+fn is_marker(line: &[u8], marker: &[u8]) -> bool {
+    line.strip_prefix(marker)
+        .is_some_and(|rest| matches!(rest, [] | [b' ' | b'\n', ..] | [b'\r', b'\n', ..]))
+}
+
 fn append_side(content: &mut Vec<u8>, lines: &[&[u8]], newline: &[u8]) {
     append(content, lines);
 
@@ -457,6 +491,45 @@ mod tests {
             merge("b", "X", "Y").0,
             "<<<<<<< main\nX\n=======\nY\n>>>>>>> topic\n"
         );
+    }
+
+    #[test]
+    fn markers_left_in_a_file_are_found() {
+        let merged = merge_lines(
+            b"a\nb\nc\n1\n2\n3\n4\n5\nd\n",
+            b"a\nX\nc\n1\n2\n3\n4\n5\nD\n",
+            b"a\nY\nc\n1\n2\n3\n4\n5\nE\n",
+            "main",
+            "새기능",
+        );
+        assert_eq!(merged.conflicts, 2);
+        assert_eq!(
+            conflict_marker_lines(&merged.content),
+            [2, 4, 6, 13, 15, 17]
+        );
+
+        let cases: [(&str, &[usize]); 14] = [
+            ("", &[]),
+            ("<<<<<<<\r\na\r\n=======\r\nb\r\n>>>>>>>", &[1, 3, 5]),
+            ("\u{feff}<<<<<<< main\n", &[1]),
+            ("a\n>>>>>>> topic\n", &[2]),
+            ("a\n=======\nb\n>>>>>>> topic\n", &[2, 4]),
+            ("<<<<<<< main\na\n=======\nb\n", &[1, 3]),
+            (
+                "title\n=======\n\n<<<<<<< main\n=======\n>>>>>>> x\n\nnext\n=======\n",
+                &[4, 5, 6],
+            ),
+            ("title\n=======\n\na\n=======\nb\n>>>>>>> x\n", &[5, 7]),
+            ("title\n=======\n", &[]),
+            ("a\n=======\nb\n=======\n", &[]),
+            ("<<<<<<<< eight\n>>>>>>>>\n>>>>>> six\n", &[]),
+            (" <<<<<<< indented\ntext >>>>>>> inside\n", &[]),
+            ("<<<<<<<main\n>>>>>>>\ttab\n", &[]),
+            (">>> quoted\n> > > > > > > mail\n", &[]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(conflict_marker_lines(text.as_bytes()), expected, "{text:?}");
+        }
     }
 
     const HANGUL: &[u8] = b"\xC7\xD1\xB1\xDB\n";
