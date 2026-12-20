@@ -1,43 +1,14 @@
 mod cli_support;
 
-use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cli_support::repo_support::*;
 use sourcemanager::store::compute_ref;
-use sourcemanager::win::{ATTRIBUTE_READONLY, SHARE_ALL};
+use sourcemanager::win::ATTRIBUTE_READONLY;
 use sourcemanager::work::{Folder, Opened, now, read_stable};
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetFileInformationByHandle(
-        file: *mut c_void,
-        class: i32,
-        info: *const c_void,
-        size: u32,
-    ) -> i32;
-}
-
-fn set_last_change(path: &Path, time: i64) {
-    const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
-    const BASIC_INFO: i32 = 0;
-    let file = OpenOptions::new()
-        .access_mode(READ_AND_WRITE_ATTRIBUTES)
-        .share_mode(SHARE_ALL)
-        .open(path)
-        .unwrap();
-    let times_and_attributes = [time, time, time, time, 0];
-    let size = size_of_val(&times_and_attributes) as u32;
-    let info = times_and_attributes.as_ptr().cast();
-    let is_set =
-        unsafe { SetFileInformationByHandle(file.as_raw_handle(), BASIC_INFO, info, size) };
-    assert!(is_set != 0, "{}", std::io::Error::last_os_error());
-}
 
 fn lock(place: &Place, name: &str) -> File {
     OpenOptions::new()
@@ -193,6 +164,8 @@ fn an_undo_brings_back_the_attributes_of_a_file_put_back_by_hand() {
 
 #[cfg(feature = "failpoints")]
 mod failing {
+    use std::path::Path;
+
     use super::cli_support::{Project, Said, has, sm};
     use super::*;
     use sourcemanager::win;

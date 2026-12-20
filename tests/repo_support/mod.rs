@@ -8,13 +8,14 @@ use std::ffi::{OsString, c_void};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use sourcemanager::Result;
 use sourcemanager::repo::{Change, ChangeKind, CommitOptions, Repo};
 use sourcemanager::store::{Id, State};
+use sourcemanager::win::SHARE_ALL;
 use sourcemanager::wpath::{self, WPath};
 use temporary::Temporary;
 
@@ -236,14 +237,33 @@ pub fn edit_leaving_no_trace(path: &Path) {
     let handle = file.as_raw_handle();
     let mut info = BasicInfo::default();
     let size = size_of::<BasicInfo>() as u32;
-    let read = unsafe { GetFileInformationByHandleEx(handle, 0, &mut info, size) };
-    assert!(read != 0);
+    let is_read = unsafe { GetFileInformationByHandleEx(handle, 0, &mut info, size) };
+    assert!(is_read != 0);
     let mut first = [0];
     file.read_exact(&mut first).unwrap();
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&[first[0] ^ 1]).unwrap();
-    let set = unsafe { SetFileInformationByHandle(handle, 0, &info, size) };
-    assert!(set != 0);
+    set_basic_info(&file, &info);
+}
+
+fn set_basic_info(file: &fs::File, info: &BasicInfo) {
+    let size = size_of::<BasicInfo>() as u32;
+    let is_set = unsafe { SetFileInformationByHandle(file.as_raw_handle(), 0, info, size) };
+    assert!(is_set != 0, "{}", std::io::Error::last_os_error());
+}
+
+pub fn set_last_change(path: &Path, time: i64) {
+    const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
+    let file = fs::OpenOptions::new()
+        .access_mode(READ_AND_WRITE_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(path)
+        .unwrap();
+    let info = BasicInfo {
+        times: [time; 4],
+        attributes: 0,
+    };
+    set_basic_info(&file, &info);
 }
 
 pub fn plain(path: &Path) -> String {
