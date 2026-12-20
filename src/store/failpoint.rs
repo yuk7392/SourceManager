@@ -33,6 +33,7 @@ named_points! { ERRORS:
     HEAD_OPEN = "head-open",
     HEAD_CONFIRM = "head-confirm",
     HEAD_REVERT = "head-revert",
+    HEAD_THREAD = "head-thread",
 }
 
 pub const EXIT_CODE: u32 = 86;

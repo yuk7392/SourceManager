@@ -306,8 +306,15 @@ impl Writer {
         self.interrupted = None;
         let this = &*self;
         Ok(std::thread::scope(|scope| {
-            scope.spawn(|| second_sheet.write());
-            work(this)
+            let write = || second_sheet.write();
+            let started = failpoint::error_at(failpoint::HEAD_THREAD)
+                .and_then(|()| std::thread::Builder::new().spawn_scoped(scope, write));
+            let done = work(this);
+            if started.is_err() {
+                second_sheet.write();
+            }
+
+            done
         }))
     }
 

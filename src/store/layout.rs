@@ -99,16 +99,15 @@ pub fn format_text(project: &ProjectId) -> String {
 pub fn read_format(layout: &Layout) -> Result<ProjectId> {
     let path = layout.format();
     let bytes = match retry(|| fs::read(&path)) {
+        Err(error) if is_missing(&error) && layout.unfinished_format().exists() => {
+            return Err(Error::stopped(format!(
+                "만들기가 끝나지 않은 기록입니다: {}\n\
+                 만들던 명령을 다시 실행하세요. `sm clone`이었으면 다른 새 폴더를 적어 다시 실행하세요.",
+                show(layout.root())
+            )));
+        }
         Err(error) if is_missing(&error) && layout.heads().iter().any(|head| head.exists()) => {
-            return Err(if layout.unfinished_format().exists() {
-                Error::stopped(format!(
-                    "만들기가 끝나지 않은 기록입니다: {}\n\
-                     만들던 명령을 다시 실행하세요. `sm clone`이었으면 다른 새 폴더를 적어 다시 실행하세요.",
-                    show(layout.root())
-                ))
-            } else {
-                message::damaged_store(layout)
-            });
+            return Err(message::damaged_store(layout));
         }
         Err(error) if is_missing(&error) => {
             return Err(Error::stopped(format!(

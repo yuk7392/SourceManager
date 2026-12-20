@@ -1515,3 +1515,38 @@ fn the_cache_is_replaced_only_when_nothing_else_changed() {
     writer.save_cache(b"cannot be placed");
     assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
 }
+
+#[test]
+fn every_start_of_a_creation_can_be_gone_on_with() {
+    let temp = TempDir::new("begun");
+    let root = temp.root();
+    let begun: [&[&str]; 7] = [
+        &[],
+        &["lock"],
+        &["tmp/"],
+        &["lock", "tmp/"],
+        &["lock", "tmp/format"],
+        &["lock", "tmp/format", "data/"],
+        &["lock", "tmp/format", "data/000000.dat", "index/"],
+    ];
+    for names in begun {
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for name in names {
+            let path = root.join(name);
+            if name.ends_with('/') {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"").unwrap();
+            }
+        }
+
+        let refused = Store::open(&root).err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::Stopped, "{names:?}");
+        let is_told = refused.message.contains("만들기가 끝나지 않은");
+        assert_eq!(is_told, names.contains(&"tmp/format"), "{refused}");
+        create(&root, "init", &Vec::new());
+        assert_eq!(history(&Store::open(&root).unwrap()), ["init"]);
+    }
+}

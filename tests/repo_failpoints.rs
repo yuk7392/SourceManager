@@ -114,8 +114,11 @@ fn run(repo: &Repo, command: &str) -> Result<()> {
 fn command_child() {
     let root = std::env::var_os("SM_TEST_ROOT").unwrap();
     let command = std::env::var("SM_TEST_COMMAND").unwrap();
-    let repo = Repo::open(Path::new(&root)).unwrap();
-    if let Err(error) = run(&repo, &command) {
+    let done = match command.as_str() {
+        "init" => Repo::init(Path::new(&root)).map(drop),
+        _ => run(&Repo::open(Path::new(&root)).unwrap(), &command),
+    };
+    if let Err(error) = done {
         println!("refused: {error}");
         std::process::exit(7);
     }
@@ -794,4 +797,37 @@ fn the_interrupted_command_is_the_first_to_be_undone() {
         let after = place.repo().undo_list(usize::MAX).unwrap();
         assert!(after.iter().all(|entry| !entry.is_interrupted));
     }
+}
+
+#[test]
+fn a_command_without_a_thread_still_writes_both_sheets() {
+    let place = Place::new("no-thread");
+    set_up(&place, "switch");
+    let end = run_child(&place, "switch", &[("SM_IO_ERROR", "head-thread")]);
+    assert_eq!(end, End::Finished);
+    assert!(place.repo().status().unwrap().interrupted.is_none());
+    let sheet = |name: &str| fs::read(place.root.join(".sm").join(name)).unwrap();
+    assert!(sheet("head.a") == sheet("head.b"));
+    place.assert_sound();
+}
+
+#[test]
+fn a_killed_creation_can_be_started_again() {
+    let mut deaths = 0;
+    for point in store_points::names() {
+        let place = Place::empty("killed-init");
+        fs::write(place.root.join("mine"), "1").unwrap();
+        let end = run_child(&place, "init", &[("SM_FAILPOINT", point)]);
+        deaths += (end == End::Died) as usize;
+        let made = Repo::open(&place.root).and_then(|repo| repo.read());
+        if made.is_err() {
+            Repo::init(&place.root).unwrap();
+        }
+
+        assert!(place.exists("mine"));
+        place.commit("1");
+        place.assert_sound();
+    }
+
+    assert!(deaths >= 4, "{deaths}");
 }

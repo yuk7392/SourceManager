@@ -177,7 +177,7 @@ pub struct SecondSheet {
 }
 
 impl SecondSheet {
-    pub fn write(self) {
+    pub fn write(&self) {
         let written = open_sheet(&self.path).and_then(|file| write_sheet(&file, &self.bytes));
         if written.is_ok() {
             failpoint::hit(failpoint::HEAD_SECOND);
