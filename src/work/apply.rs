@@ -18,7 +18,7 @@ use super::read::{
     stat_of,
 };
 use crate::store::failpoint::hit;
-use crate::store::{FileValue, Store, compute_ref, parallel_map, parallel_map_within};
+use crate::store::{FileValue, Store, compute_ref, internal, parallel_map, parallel_map_within};
 use crate::win;
 use crate::wpath::WPath;
 use crate::{Error, Result};
@@ -244,8 +244,8 @@ impl<'a> Held<'a> {
 
         if !blocked.is_empty() {
             return Err(Error::stopped(format!(
-                "저장하지 않는 파일이 있는 자리에 다른 파일을 놓아야 해서 멈췄습니다. 바뀐 것은 없습니다.{}\n\
-                 이 파일들을 다른 곳으로 옮긴 뒤 다시 실행하세요.",
+                "제외된 파일이나 링크가 있는 자리에 다른 파일을 놓아야 해서 멈췄습니다. 바뀐 것은 없습니다.{}\n\
+                 이 파일이나 링크를 다른 곳으로 옮긴 뒤 다시 실행하세요.",
                 self.folder.list(&blocked)
             )));
         }
@@ -405,7 +405,7 @@ impl<'a> Held<'a> {
             }
 
             Error::stopped(format!(
-                "명령이 도는 사이에 같은 이름의 파일이나 폴더가 새로 생겨서 멈췄습니다.{}\n\
+                "명령을 실행하는 사이에 같은 이름의 파일이나 폴더가 새로 생겨서 멈췄습니다.{}\n\
                  다른 곳으로 옮긴 뒤 다시 실행하세요.",
                 self.folder.list([path])
             ))
@@ -486,9 +486,7 @@ impl<'a> Held<'a> {
     fn place_new(&self, item: &Item) -> Result<()> {
         let path = self.folder.path(&item.step.path);
         let new = lock(&item.new);
-        let file = new
-            .as_ref()
-            .ok_or_else(|| Error::stopped(format!("놓을 파일이 없습니다: {}", item.step.path)))?;
+        let file = new.as_ref().ok_or_else(|| internal("준비하지 않은 파일"))?;
         if failpoint::place_fails() {
             return Err(Error::stopped("시험용 실패"));
         }
@@ -796,7 +794,7 @@ fn hold_files(
 
         if !changed.is_empty() {
             return Err(Error::stopped(format!(
-                "명령이 도는 사이에 바뀐 파일이 있어 멈췄습니다. 바꾼 것은 없습니다.{}\n다시 실행하세요.",
+                "명령을 실행하는 사이에 바뀐 파일이 있어 멈췄습니다. 바뀐 것은 없습니다.{}\n다시 실행하세요.",
                 folder.list(changed)
             ))
             .into());

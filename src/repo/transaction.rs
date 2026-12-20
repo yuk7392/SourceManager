@@ -358,7 +358,7 @@ fn give_up(writer: &mut Writer, error: Error, is_restored: bool) -> Error {
     Error::new(
         error.kind,
         format!(
-            "{error}\n폴더를 되돌리지 못한 채 멈췄습니다. 까닭을 해결한 뒤 `sm undo`를 실행하면 \
+            "{error}\n폴더를 되돌리지 못한 채 멈췄습니다. 원인을 해결한 뒤 `sm undo`를 실행하면 \
              명령을 실행하기 전으로 돌아갑니다."
         ),
     )
