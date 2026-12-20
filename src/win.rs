@@ -773,12 +773,16 @@ pub fn flush_file(file: &File) -> io::Result<()> {
 }
 
 pub fn flush_dir(path: &Path) -> io::Result<()> {
-    OpenOptions::new()
+    let folder = OpenOptions::new()
         .access_mode(GENERIC_WRITE)
         .share_mode(SHARE_ALL)
         .custom_flags(FLAG_BACKUP_SEMANTICS)
-        .open(verbatim(path)?)?
-        .sync_all()
+        .open(verbatim(path)?)?;
+
+    match folder.sync_all() {
+        Err(error) if is_unsupported(&error) => Ok(()),
+        flushed => flushed,
+    }
 }
 
 pub fn attributes(path: &Path) -> io::Result<u32> {
@@ -1369,6 +1373,20 @@ mod tests {
         fs::write(&source, b"y").unwrap();
         drop(reader);
         assert_eq!(fs::read(&source).unwrap(), b"y");
+    }
+
+    #[test]
+    fn a_network_folder_that_cannot_be_flushed_is_no_error() {
+        let folder = TempDir::new("flush-network");
+        let local = folder.0.to_str().unwrap();
+        let shared = PathBuf::from(local.replacen(":", "$", 1));
+        let shared = Path::new(r"\\localhost").join(shared.to_str().unwrap());
+        if attributes(&shared).is_err() {
+            return;
+        }
+
+        flush_dir(&shared).unwrap();
+        assert!(flush_dir(&shared.join("missing")).is_err());
     }
 
     #[test]
