@@ -18,6 +18,7 @@ mod undo;
 mod verify;
 
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub use backup::{BackupOutcome, CloneOutcome, CopyProgress, CopyStep};
 pub use branch::BranchInfo;
@@ -125,9 +126,7 @@ impl Repo {
         } else {
             std::path::absolute(start).map_err(|error| Error::at_path(start, &error))?
         };
-        let typed_root = start
-            .ancestors()
-            .find(|dir| dir.join(STORE_DIR).is_dir())
+        let typed_root = find_root(&start)?
             .ok_or_else(|| {
                 Error::stopped(format!(
                     "SourceManager 프로젝트가 아닙니다: {}\n\
@@ -136,13 +135,15 @@ impl Repo {
                 ))
             })?
             .to_path_buf();
+        let root = real_path(&typed_root)?;
+        let here = start
+            .strip_prefix(&typed_root)
+            .ok()
+            .and_then(WPath::from_relative)
+            .unwrap_or_default();
         Ok(Self {
-            root: real_path(&typed_root)?,
-            here: start
-                .strip_prefix(&typed_root)
-                .ok()
-                .and_then(WPath::from_relative)
-                .unwrap_or_default(),
+            here: paths::with_long_names(&root, here),
+            root,
             typed_root,
             start,
         })
@@ -161,7 +162,8 @@ impl Repo {
     }
 
     pub fn path(&self, typed: &Path) -> Result<WPath> {
-        paths::inside(&[&self.typed_root, &self.root], &self.start, typed)
+        let path = paths::inside(&[&self.typed_root, &self.root], &self.start, typed)?;
+        Ok(paths::with_long_names(&self.root, path))
     }
 
     pub fn paths<P: AsRef<Path>>(&self, typed: &[P]) -> Result<Vec<WPath>> {
@@ -208,6 +210,25 @@ impl Reading {
             state,
         })
     }
+}
+
+fn find_root(start: &Path) -> Result<Option<&Path>> {
+    for dir in start.ancestors() {
+        let place = dir.join(STORE_DIR);
+        let unreadable = |error: io::Error| Error::at_path(&place, &error);
+        match fs::symlink_metadata(&place) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(unreadable(error)),
+            Ok(_) if fs::metadata(&place).map_err(unreadable)?.is_dir() => return Ok(Some(dir)),
+            Ok(_) => {}
+        }
+    }
+
+    Ok(None)
 }
 
 fn real_path(path: &Path) -> Result<PathBuf> {

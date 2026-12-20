@@ -107,3 +107,95 @@ fn ignore_takes_names_as_they_are_typed() {
     project.ok(&["ignore", "보고서[0-9].txt"]);
     assert_eq!(project.status(), ["+.smignore", "+sub/build dir.txt"]);
 }
+
+#[test]
+fn an_unfinished_start_can_be_started_again() {
+    for leftovers in [
+        [].as_slice(),
+        &["lock"],
+        &["tmp/format", "head.a", "data/0"],
+    ] {
+        let project = Project::empty("cli-init-again");
+        let store = project.root.join(".sm");
+        fs::create_dir(&store).unwrap();
+        for name in leftovers {
+            let path = store.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+
+        let said = project.ok(&["init"]);
+        assert!(!said.contains("다른 프로젝트"), "{said}");
+        project.write("a.txt", "1\n");
+        project.ok(&["commit", "-m", "first"]);
+        project.ok(&["verify"]);
+        has(&project.stopped(&["init"]), &["이미"]);
+    }
+}
+
+fn link(place: &Path, target: &Path) {
+    let done = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([show_path(place), show_path(target)])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[test]
+fn an_unreadable_record_is_not_skipped_for_an_outer_one() {
+    let project = Project::with_commit("cli-unreadable-record");
+    let inner = project.root.join("inner");
+    let away = project.beside("away");
+    fs::create_dir(&inner).unwrap();
+    fs::create_dir(&away).unwrap();
+    link(&inner.join(".sm"), &away);
+    fs::remove_dir(&away).unwrap();
+    let said = project.run_in(&inner, &["status"]);
+    assert_eq!((said.code, said.out.as_str()), (1, ""), "{said:?}");
+    has(&said.err, &["inner\\.sm"]);
+    fs::remove_dir(inner.join(".sm")).unwrap();
+    assert_eq!(project.run_in(&inner, &["status"]).code, 0);
+}
+
+fn short_name(path: &Path) -> Option<PathBuf> {
+    let done = Command::new("cmd")
+        .args(["/d", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"])
+        .current_dir(show_path(path))
+        .output()
+        .unwrap();
+    let short = PathBuf::from(String::from_utf8(done.stdout).unwrap().trim());
+    (short.is_dir() && short.file_name() != path.file_name()).then_some(short)
+}
+
+#[test]
+fn short_names_mean_the_same_files() {
+    let project = Project::empty("cli-short-names");
+    let root = project.root.join("my long project");
+    let inside = root.join("my long folder");
+    let file = inside.join("a long name.txt");
+    fs::create_dir_all(&inside).unwrap();
+    assert_eq!(project.run_in(&root, &["init"]).code, 0);
+    fs::write(&file, "1\n").unwrap();
+    assert_eq!(project.run_in(&root, &["commit", "-m", "1"]).code, 0);
+    let (Some(short_root), Some(short_inside)) = (short_name(&root), short_name(&inside)) else {
+        return;
+    };
+
+    let name = short_inside.file_name().unwrap().to_str().unwrap();
+    let whole = short_inside.join("a long name.txt");
+    let cases: &[(&Path, &str)] = &[
+        (&root, whole.to_str().unwrap()),
+        (&root, short_root.to_str().unwrap()),
+        (&root, &format!("{name}/a long name.txt")),
+        (&root, &format!("{name}/*.txt")),
+        (&short_inside, "a long name.txt"),
+        (&short_inside, file.to_str().unwrap()),
+    ];
+    for (dir, typed) in cases {
+        fs::write(&file, "2\n").unwrap();
+        let said = project.run_in(dir, &["restore", typed]);
+        assert_eq!(said.code, 0, "{dir:?} {typed} {said:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"1\n", "{dir:?} {typed}");
+    }
+}

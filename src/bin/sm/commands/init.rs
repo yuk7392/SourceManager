@@ -22,8 +22,9 @@ pub const COMMAND: Command = Command {
 
 fn run(_: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let dir = env::current_dir()?;
-    let outer = Repo::open(&dir).ok();
-    if outer.as_ref().is_some_and(|repo| repo.here().is_root()) {
+    let found = Repo::open(&dir).ok();
+    let is_here = found.as_ref().is_some_and(|repo| repo.here().is_root());
+    if is_here && found.as_ref().is_some_and(|repo| repo.read().is_ok()) {
         return Err(Error::stopped(format!(
             "이미 버전 관리를 시작한 폴더입니다: {}\n지금 상태를 보려면 `sm status`를 실행하세요.",
             show_path(&dir)
@@ -31,6 +32,11 @@ fn run(_: &Arguments, screen: &mut Screen) -> Result<Ending> {
     }
 
     Repo::init(&dir)?;
+    let outer = if is_here {
+        dir.parent().and_then(|parent| Repo::open(parent).ok())
+    } else {
+        found
+    };
     screen.line(format!("버전 관리를 시작했습니다: {}", show_path(&dir)));
     if let Some(outer) = outer {
         screen.line(format!(

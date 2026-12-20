@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 
-use crate::win::show_path;
+use crate::win::{self, show_path};
 use crate::wpath::{self, WPath};
 use crate::{Error, ErrorKind, Result};
 
@@ -70,35 +70,77 @@ pub fn inside(roots: &[&Path], start: &Path, typed: &Path) -> Result<WPath> {
             format!("프로젝트 폴더 안의 경로가 아닙니다: {}", show_path(typed)),
         )
     };
-    let start = walk(nowhere.clone(), start).ok_or_else(outside)?;
-    let target = walk(start, typed).ok_or_else(outside)?;
-    for root in roots {
-        let root = walk(nowhere.clone(), root).ok_or_else(outside)?;
-        let is_inside = root.volume == target.volume
-            && target.names.len() >= root.names.len()
-            && root
-                .names
-                .iter()
-                .zip(&target.names)
-                .all(|(left, right)| left == right || wpath::fold(left) == wpath::fold(right));
-        if !is_inside {
-            continue;
-        }
-
-        let mut path = WPath::root();
-        for name in &target.names[root.names.len()..] {
-            path = path.join(name).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Usage,
-                    format!("파일 이름으로 쓸 수 없는 경로입니다: {}", show_path(typed)),
-                )
-            })?;
-        }
-
-        return Ok(path);
+    let as_typed = walk(nowhere.clone(), start).and_then(|start| walk(start, typed));
+    let names_inside = |target: &Parts| {
+        roots.iter().find_map(|root| {
+            let root = walk(nowhere.clone(), root)?;
+            let is_inside =
+                root.volume == target.volume
+                    && target.names.len() >= root.names.len()
+                    && root.names.iter().zip(&target.names).all(|(left, right)| {
+                        left == right || wpath::fold(left) == wpath::fold(right)
+                    });
+            is_inside.then(|| target.names[root.names.len()..].to_vec())
+        })
+    };
+    let names = as_typed
+        .and_then(|target| names_inside(&target))
+        .or_else(|| {
+            let actual = with_real_folder(&start.join(typed))?;
+            names_inside(&walk(nowhere.clone(), &actual)?)
+        })
+        .ok_or_else(outside)?;
+    let mut path = WPath::root();
+    for name in names {
+        path = path.join(&name).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Usage,
+                format!("파일 이름으로 쓸 수 없는 경로입니다: {}", show_path(typed)),
+            )
+        })?;
     }
 
-    Err(outside())
+    Ok(path)
+}
+
+fn with_real_folder(path: &Path) -> Option<PathBuf> {
+    let whole = std::path::absolute(path).ok()?;
+    let folder = whole.ancestors().find(|dir| dir.is_dir())?;
+    let rest = whole.strip_prefix(folder).ok()?;
+    Some(win::resolve_root(folder).ok()?.join(rest))
+}
+
+pub fn with_long_names(root: &Path, path: WPath) -> WPath {
+    const MARK: u8 = b'~';
+    if !path.as_bytes().contains(&MARK) {
+        return path;
+    }
+
+    let mut long = WPath::root();
+    for name in path.components() {
+        let as_typed = long.join(name).unwrap_or_default();
+        let found = Some(name)
+            .filter(|name| name.contains(&MARK))
+            .and_then(|_| long_name_of_dir(root, &long, &as_typed));
+        long = found.unwrap_or(as_typed);
+    }
+
+    long
+}
+
+fn long_name_of_dir(root: &Path, parent: &WPath, dir: &WPath) -> Option<WPath> {
+    let place = dir.under(root);
+    if !place.is_dir() {
+        return None;
+    }
+
+    let actual = win::resolve_root(&place).ok()?;
+    let is_beside = actual.parent()? == win::resolve_root(&parent.under(root)).ok()?;
+    if !is_beside {
+        return None;
+    }
+
+    parent.join(&encode(actual.file_name()?))
 }
 
 #[cfg(test)]
