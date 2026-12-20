@@ -161,6 +161,61 @@ fn status_equals_a_full_comparison() {
     }
 }
 
+fn change_access(place: &Place, dice: &mut Dice) {
+    let dir = place.path(dice.pick(&["x", "x/y", "x z"]));
+    if dir.is_dir() {
+        match dice.below(2) {
+            0 => keep_to_oneself(&dir),
+            _ => let_others_read(&dir),
+        }
+    }
+}
+
+fn access_of_dirs(place: &Place) -> BTreeMap<WPath, String> {
+    let empty = empty_dirs(&place.root);
+    let mut dirs = BTreeMap::new();
+    for path in snapshot(&place.root).keys().chain(&empty) {
+        let full = path.under(&place.root);
+        let mut dir = if full.is_dir() {
+            Some(path.clone())
+        } else {
+            path.parent()
+        };
+        while let Some(inside) = dir {
+            dir = inside.parent();
+            let access = access_of(&inside.under(&place.root));
+            if dirs.insert(inside, access).is_some() {
+                break;
+            }
+        }
+    }
+
+    dirs
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Scene {
+    picture: Picture,
+    access: BTreeMap<WPath, String>,
+}
+
+impl Scene {
+    fn of(place: &Place) -> Self {
+        Self {
+            picture: place.picture(),
+            access: access_of_dirs(place),
+        }
+    }
+
+    fn assert_same(&self, expected: &Self, when: &str) {
+        assert_same(&self.picture, &expected.picture, when);
+        for (dir, access) in &expected.access {
+            let is_same = self.access.get(dir) == Some(access);
+            assert!(is_same, "{when}: access of {dir}");
+        }
+    }
+}
+
 fn run_something(place: &Place, dice: &mut Dice) -> Option<&'static str> {
     let repo = place.repo();
     let branch = *dice.pick(&["main", "하나", "둘"]);
@@ -189,7 +244,7 @@ fn random_commands_undo_to_the_byte() {
         let place = Place::new(&format!("random-commands-{seed}"));
         let mut dice = Dice::new(seed + 100);
         place.write(".gitignore", "*.log\nbuild/\n");
-        let mut pictures: Vec<(Picture, Picture)> = Vec::new();
+        let mut scenes: Vec<(Scene, Scene)> = Vec::new();
         for step in 0..steps(150) {
             if dice.below(3) == 0 {
                 for _ in 0..dice.below(4) {
@@ -197,48 +252,52 @@ fn random_commands_undo_to_the_byte() {
                 }
             }
 
+            if dice.below(12) == 0 {
+                change_access(&place, &mut dice);
+            }
+
             let head = place.repo().read().unwrap().op_id;
-            let before = place.picture();
+            let before = Scene::of(&place);
             let ran = run_something(&place, &mut dice);
-            let after = place.picture();
+            let after = Scene::of(&place);
             let when = format!("seed {seed} step {step} {ran:?}");
             if place.repo().read().unwrap().op_id == head {
-                assert_same(&after, &before, &when);
+                after.assert_same(&before, &when);
                 continue;
             }
 
             assert!(ran.is_some(), "{when}");
             place.repo().undo(false).unwrap();
-            assert_same(&place.picture(), &before, &format!("{when} undo"));
+            Scene::of(&place).assert_same(&before, &format!("{when} undo"));
             place.repo().redo(false).unwrap();
-            assert_same(&place.picture(), &after, &format!("{when} redo"));
-            pictures.push((before, after));
+            Scene::of(&place).assert_same(&after, &format!("{when} redo"));
+            scenes.push((before, after));
         }
 
-        let before = place.picture();
+        let before = Scene::of(&place);
         if place.try_commit("끝").is_ok() {
-            pictures.push((before, place.picture()));
+            scenes.push((before, Scene::of(&place)));
         }
 
-        assert!(pictures.len() > 20, "seed {seed}: {}", pictures.len());
-        let untouched = pictures
+        assert!(scenes.len() > 20, "seed {seed}: {}", scenes.len());
+        let untouched = scenes
             .windows(2)
             .rev()
             .take_while(|pair| pair[0].1 == pair[1].0)
             .count();
-        let (_, last) = pictures.split_at(pictures.len() - untouched - 1);
-        if place.picture() != last[untouched].1 {
+        let (_, last) = scenes.split_at(scenes.len() - untouched - 1);
+        if Scene::of(&place) != last[untouched].1 {
             continue;
         }
 
         for (before, _) in last.iter().rev() {
             place.repo().undo(false).unwrap();
-            assert_same(&place.picture(), before, &format!("seed {seed} back"));
+            Scene::of(&place).assert_same(before, &format!("seed {seed} back"));
         }
 
         for (_, after) in last {
             place.repo().redo(false).unwrap();
-            assert_same(&place.picture(), after, &format!("seed {seed} forth"));
+            Scene::of(&place).assert_same(after, &format!("seed {seed} forth"));
         }
 
         place.assert_sound();
