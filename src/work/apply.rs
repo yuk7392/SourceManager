@@ -502,7 +502,10 @@ impl<'a> Held<'a> {
     }
 
     fn remove_emptied_dirs(&mut self, rights: &mut FolderRights) {
-        let mut needed = HashSet::new();
+        let renamed = self.wanted_dirs.iter();
+        let mut needed: HashSet<WPath> = renamed
+            .filter_map(|wanted| wanted.differs_in_case.clone())
+            .collect();
         let mut by_depth: BTreeMap<usize, BTreeSet<WPath>> = BTreeMap::new();
         for item in &self.items {
             if item.step.after.is_some() {

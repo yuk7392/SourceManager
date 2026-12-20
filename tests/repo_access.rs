@@ -188,3 +188,53 @@ fn a_file_takes_the_place_of_an_emptied_folder_with_its_own_access() {
     place.repo().undo(false).unwrap();
     assert_same(&place.picture(), &before, "undo");
 }
+
+#[test]
+fn a_folder_that_changes_only_in_case_keeps_its_access() {
+    for has_ignored_file in [false, true] {
+        let place = Place::new("access-case");
+        place.write(".smignore", "*.log\n");
+        place.write("dir/a", "1");
+        place.write("dir/sub/a", "1");
+        place.commit("1");
+        place.repo().switch_to_new("b").unwrap();
+        for (old, new) in [("dir/sub", "dir/Sub"), ("dir", "Dir")] {
+            fs::rename(place.path(old), place.path("between")).unwrap();
+            fs::rename(place.path("between"), place.path(new)).unwrap();
+        }
+
+        place.write("Dir/c", "2");
+        place.commit("2");
+        place.repo().switch("main", false).unwrap();
+        let_others_read(&place.root);
+        keep_to_oneself(&place.path("dir"));
+        icacls(&place.path("dir/sub"), &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        if has_ignored_file {
+            place.write("dir/k.log", "k");
+        }
+
+        let before = [
+            access_of(&place.path("dir")),
+            access_of(&place.path("dir/sub")),
+        ];
+        for round in ["switch", "undo", "redo"] {
+            let repo = place.repo();
+            match round {
+                "switch" => drop(repo.switch("b", false).unwrap()),
+                "undo" => drop(repo.undo(false).unwrap()),
+                _ => drop(repo.redo(false).unwrap()),
+            }
+
+            let after = [
+                access_of(&place.path("dir")),
+                access_of(&place.path("dir/sub")),
+            ];
+            assert!(after == before, "{round} {has_ignored_file}");
+            let is_changed = place.exists("Dir/Sub/a") && place.exists("Dir/c");
+            assert_eq!(is_changed, round != "undo", "{round} {has_ignored_file}");
+        }
+
+        let placed = access_of(&place.path("Dir/c"));
+        assert!(placed == access_of_new_file(&place.path("Dir")));
+    }
+}
