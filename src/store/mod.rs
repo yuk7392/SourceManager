@@ -26,7 +26,7 @@ pub use object::{
     OpKind, Ref, RefKind, State, Timestamp, Tree, TreeEntry,
 };
 pub use record::Position;
-pub use writer::Writer;
+pub use writer::{Locked, Writer};
 
 use content::lock;
 use files::{Appender, DataFiles};

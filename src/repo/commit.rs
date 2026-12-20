@@ -31,7 +31,7 @@ impl Repo {
             return Err(Error::new(ErrorKind::Usage, "commit 설명이 비어 있습니다."));
         }
 
-        let transaction = self.begin()?;
+        let transaction = self.begin_and_survey()?;
         let mut state = transaction.state().clone();
         let merge = state.merge.take();
         if let Some(merge) = &merge {

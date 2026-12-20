@@ -38,6 +38,7 @@ pub use undo::{UndoEntry, UndoOutcome};
 pub use verify::{Affected, Owner, VerifyReport};
 
 use crate::store::{Branch, Commit, Id, Op, OpKind, State, Store, Timestamp, Writer};
+use crate::work::Surveying;
 use crate::wpath::WPath;
 use crate::{Error, Result, win, work};
 
@@ -185,6 +186,13 @@ impl Repo {
 
     pub fn begin(&self) -> Result<Transaction> {
         Transaction::begin(self.folder()?, Writer::open(&self.store_root())?)
+    }
+
+    fn begin_and_survey(&self) -> Result<Transaction> {
+        let folder = self.folder()?;
+        let locked = Writer::lock(&self.store_root())?;
+        let surveying = Surveying::start(&folder, locked.location());
+        Ok(Transaction::begin(folder, locked.open()?)?.surveying(surveying))
     }
 }
 

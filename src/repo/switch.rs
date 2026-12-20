@@ -23,7 +23,7 @@ pub struct SwitchOutcome {
 
 impl Repo {
     pub fn switch(&self, name: &str, include_large: bool) -> Result<SwitchOutcome> {
-        let transaction = self.begin()?;
+        let transaction = self.begin_and_survey()?;
         let store = transaction.writer();
         let mut state = transaction.state().clone();
         let target = find_branch(&state, name)

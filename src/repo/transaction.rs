@@ -1,12 +1,13 @@
 use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
 
 use super::{head_commit, timestamp, tree_of};
 use crate::store::{
     FileChange, FileValue, Id, JournalState, Op, OpKind, Ref, State, Store, Writer, parallel_map,
 };
 use crate::work::{
-    Folder, Held, Listing, Opened, Step, Surroundings, Survey, Unreadable, WorkFile, load_cache,
-    pack_cache, read_stable,
+    Folder, Held, Listing, Opened, Step, Surroundings, Survey, Surveying, Unreadable, WorkFile,
+    load_cache, pack_cache, read_stable,
 };
 use crate::wpath::WPath;
 use crate::{Error, ErrorKind, Result};
@@ -25,6 +26,7 @@ pub struct Transaction {
     op_id: Id,
     op: Op,
     state: State,
+    surveying: Mutex<Option<Surveying>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +77,15 @@ impl Transaction {
             op_id,
             op,
             state,
+            surveying: Mutex::new(None),
         })
+    }
+
+    pub(super) fn surveying(self, surveying: Surveying) -> Self {
+        Self {
+            surveying: Mutex::new(Some(surveying)),
+            ..self
+        }
     }
 
     pub fn interrupted(&self) -> Option<Id> {
@@ -110,7 +120,16 @@ impl Transaction {
     }
 
     pub fn survey(&self, also_tracked: &[Id]) -> Result<Survey> {
-        Survey::take(&self.folder, &self.writer, self.head_tree()?, also_tracked)
+        let under_way = self
+            .surveying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let tree = self.head_tree()?;
+        match under_way {
+            Some(surveying) => surveying.finish(&self.writer, tree, also_tracked),
+            None => Survey::take(&self.folder, &self.writer, tree, also_tracked),
+        }
     }
 
     pub fn store_changed(

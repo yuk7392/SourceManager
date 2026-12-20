@@ -23,7 +23,7 @@ impl Repo {
             ));
         }
 
-        let transaction = self.begin()?;
+        let transaction = self.begin_and_survey()?;
         let store = transaction.writer();
         let state = transaction.state().clone();
         let source = match from {

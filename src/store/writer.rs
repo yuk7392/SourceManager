@@ -20,7 +20,7 @@ use super::layout::{
 use super::message;
 use super::object::{Id, Kind, Object, Op, Ref};
 use super::record::{Packed, Position, file_header};
-use super::{Attempt, JournalState, Store, failpoint};
+use super::{Attempt, JournalState, Location, Store, failpoint};
 use crate::{Error, ErrorKind, Result, win};
 
 pub struct Writer {
@@ -43,6 +43,30 @@ impl Deref for Writer {
     }
 }
 
+pub struct Locked {
+    location: Location,
+    lock: File,
+}
+
+impl Locked {
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+
+    pub fn open(self) -> Result<Writer> {
+        let Location { layout, project } = self.location;
+        let store = Store::load(layout.clone(), project, true)?;
+        if store.journal == JournalState::Damaged {
+            return Err(message::damaged_journal(&layout));
+        }
+
+        prepare_for_writing(&store)?;
+        create_dir(&layout.tmp_dir())?;
+        empty_dir(&layout.tmp_dir());
+        Writer::around(store, self.lock)
+    }
+}
+
 impl Writer {
     pub fn create(root: &Path, first_op: impl FnOnce(&Writer) -> Result<Id>) -> Result<Self> {
         let layout = Layout::new(root)?;
@@ -58,20 +82,19 @@ impl Writer {
         Ok(writer)
     }
 
-    pub fn open(root: &Path) -> Result<Self> {
+    pub fn lock(root: &Path) -> Result<Locked> {
         let layout = Layout::new(root)?;
         read_format(&layout)?;
         let lock = acquire_lock(&layout)?;
         let project = read_format(&layout)?;
-        let store = Store::load(layout.clone(), project, true)?;
-        if store.journal == JournalState::Damaged {
-            return Err(message::damaged_journal(&layout));
-        }
+        Ok(Locked {
+            location: Location { layout, project },
+            lock,
+        })
+    }
 
-        prepare_for_writing(&store)?;
-        create_dir(&layout.tmp_dir())?;
-        empty_dir(&layout.tmp_dir());
-        Self::around(store, lock)
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::lock(root)?.open()
     }
 
     pub(super) fn around(store: Store, lock: File) -> Result<Self> {

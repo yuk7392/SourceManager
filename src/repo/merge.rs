@@ -31,7 +31,7 @@ pub enum MergeOutcome {
 
 impl Repo {
     pub fn merge(&self, name: &str, message: Option<&str>) -> Result<MergeOutcome> {
-        let transaction = self.begin()?;
+        let transaction = self.begin_and_survey()?;
         let store = transaction.writer();
         let mut state = transaction.state().clone();
         refuse_during_merge(&state, "다른 병합을 시작할")?;
