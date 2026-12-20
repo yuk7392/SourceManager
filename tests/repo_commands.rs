@@ -297,6 +297,15 @@ fn files_and_folders_can_change_places() {
     });
     assert_eq!(place.read("thing"), "파일");
     assert!(place.exists("Case/Name.txt") && place.exists("other/deep/x"));
+    place.repo().switch("main", false).unwrap();
+    place.write("only/here/x", "1");
+    place.commit("폴더 안에만");
+    place.repo().switch("files", false).unwrap();
+    assert!(!place.path("only").exists());
+    place.repo().undo(false).unwrap();
+    assert!(place.exists("only/here/x"));
+    place.repo().redo(false).unwrap();
+    assert!(!place.path("only").exists());
     round_trip(&place, "switch to folders", |repo| {
         repo.switch("main", false).unwrap();
     });

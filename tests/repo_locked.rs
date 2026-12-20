@@ -1,12 +1,16 @@
 mod repo_support;
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use repo_support::*;
-use sourcemanager::repo::Repo;
+use sourcemanager::Result;
+use sourcemanager::repo::{Plan, Repo, steps_to};
+use sourcemanager::store::Id;
 use sourcemanager::wpath::WPath;
 
 const SHARE_READ: u32 = 1;
@@ -118,10 +122,96 @@ fn a_running_program_stops_a_switch() {
     let picture = place.picture();
     running.kill().unwrap();
     running.wait().unwrap();
-    assert!(refused.unwrap_err().message.contains("tool.exe"));
+    let refused = refused.unwrap_err().message;
+    assert!(refused.contains("\n  tool.exe"), "{refused}");
     assert_same(&picture, &before, "refused");
     place.repo().switch("b", false).unwrap();
     assert!(!place.exists("tool.exe"));
+}
+
+fn change_midway(name: &str, rest: Duration, edit: impl FnOnce(&Place)) -> (Place, Result<Id>) {
+    let place = Place::new(name);
+    for file in ["changed", "removed", "dir/kept"] {
+        place.write(file, "old");
+    }
+
+    place.commit("1");
+    std::thread::sleep(rest);
+    let transaction = place.repo().begin().unwrap();
+    let mut survey = transaction.survey(&[]).unwrap();
+    transaction.store_changed(&mut survey, |_| true).unwrap();
+    let new = transaction
+        .writer()
+        .put_file(&mut "new".as_bytes())
+        .unwrap();
+    let wanted = [
+        (wpath("changed"), Some(new)),
+        (wpath("removed"), None),
+        (wpath("added"), Some(new)),
+    ];
+    let plan = Plan {
+        command: "test".to_owned(),
+        message: "test".to_owned(),
+        state: transaction.state().clone(),
+        steps: steps_to(&survey.listing, wanted),
+        listing: Some(survey.listing),
+    };
+    edit(&place);
+    let result = transaction.commit(plan);
+    (place, result)
+}
+
+#[test]
+fn files_changed_after_the_plan_stop_the_command() {
+    type Edit = fn(&Place);
+    let edits: [(&str, &str, Edit); 6] = [
+        ("changed", "longer", |place| {
+            place.write("changed", "mine now")
+        }),
+        ("changed", "same-size", |place| {
+            let path = place.path("changed");
+            let written = fs::metadata(&path).unwrap().modified().unwrap();
+            let mut file = OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all(b"me!").unwrap();
+            file.set_modified(written).unwrap();
+        }),
+        ("removed", "to-remove", |place| {
+            place.write("removed", "me!")
+        }),
+        ("removed", "gone", |place| place.delete("removed")),
+        ("changed", "attributes", |place| {
+            set_attributes(&place.path("changed"), 1)
+        }),
+        ("added", "appeared", |place| place.write("added", "mine")),
+    ];
+    for rest in [Duration::ZERO, Duration::from_millis(300)] {
+        for (named, when, edit) in edits {
+            let mut edited = None;
+            let (place, result) = change_midway(&format!("midway-{when}"), rest, |place| {
+                edit(place);
+                edited = Some(place.picture());
+            });
+            let refused = result.unwrap_err().message;
+            assert!(
+                refused.contains(&format!("\n  {named}")),
+                "{when}: {refused}"
+            );
+            assert_same(&place.picture(), &edited.unwrap(), when);
+            assert!(place.repo().status().unwrap().interrupted.is_none());
+            place.assert_sound();
+        }
+
+        let (place, result) = change_midway("midway-touched", rest, |place| {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(place.path("changed"))
+                .unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        });
+        result.unwrap();
+        assert_eq!(place.read("changed"), "new");
+        assert!(place.exists("added") && !place.exists("removed"));
+    }
 }
 
 #[test]
