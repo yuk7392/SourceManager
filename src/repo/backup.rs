@@ -2,12 +2,13 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::status::unsaved_changes;
 use super::{Reading, Repo, STORE_DIR, head_commit, real_path, timestamp, tree_of};
-use crate::store::{CheckReport, FileValue, Id, Op, OpKind, Store, Writer};
+use crate::store::{CheckReport, FileValue, Id, Op, OpKind, Store, Writer, project_at};
 use crate::work::{
-    Folder, FolderGoals, Held, Listing, Step, Unreadable, WorkFile, list_files, pack_cache,
+    Folder, FolderGoals, Held, Listing, Step, Unreadable, WorkFile, list_files, list_lines,
+    pack_cache,
 };
-use crate::wpath::WPath;
-use crate::{Error, Result, win};
+use crate::wpath::{WPath, quote_for_shell};
+use crate::{Error, ErrorKind, Result, win};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyStep {
@@ -38,8 +39,11 @@ pub struct CloneOutcome {
 
 impl Repo {
     pub fn backup(&self, folder: &Path, progress: CopyProgress) -> Result<BackupOutcome> {
+        if folder.as_os_str().is_empty() {
+            return Err(Error::new(ErrorKind::Usage, "백업할 폴더를 적으세요."));
+        }
+
         let folder = std::path::absolute(folder).map_err(|error| Error::at_path(folder, &error))?;
-        let place = folder.join(self.project_name());
         if is_inside(&folder, &self.root)? {
             return Err(Error::stopped(format!(
                 "프로젝트 폴더 안에는 백업할 수 없습니다: {}\n다른 드라이브나 폴더를 고르세요.",
@@ -47,6 +51,14 @@ impl Repo {
             )));
         }
 
+        let reading = self.read()?;
+        let project = reading.store.project();
+        let is_copy = project_at(&folder.join(STORE_DIR)).as_ref() == Some(project);
+        let place = if is_copy {
+            folder
+        } else {
+            folder.join(self.project_name())
+        };
         if is_inside(&place.join(STORE_DIR), &self.root)? || is_inside(&self.root, &place)? {
             return Err(Error::stopped(format!(
                 "사본을 넣을 폴더가 지금 프로젝트 폴더와 겹쳐서 백업하지 않았습니다: {}\n\
@@ -56,7 +68,6 @@ impl Repo {
         }
 
         refuse_other_files(&place)?;
-        let reading = self.read()?;
         let survey = self.survey_unsaved(&reading)?;
         let mut mirror = reading.store.mirror_to(&place.join(STORE_DIR))?;
         let is_new = mirror.previous().is_none();
@@ -107,11 +118,14 @@ impl Repo {
     }
 
     pub fn clone(copy: &Path, target: &Path, progress: CopyProgress) -> Result<CloneOutcome> {
-        let store_root = if copy.join(STORE_DIR).is_dir() {
-            copy.join(STORE_DIR)
-        } else {
-            copy.to_path_buf()
-        };
+        if copy.as_os_str().is_empty() || target.as_os_str().is_empty() {
+            return Err(Error::new(
+                ErrorKind::Usage,
+                "사본이 있는 폴더와 새로 만들 폴더를 적으세요.",
+            ));
+        }
+
+        let store_root = find_copy(copy, target)?;
         let reading = Reading::of(Store::open(&store_root)?)?;
         let target = std::path::absolute(target).map_err(|error| Error::at_path(target, &error))?;
         if is_inside(&target, &store_root)? {
@@ -153,6 +167,37 @@ impl Repo {
     }
 }
 
+fn find_copy(copy: &Path, target: &Path) -> Result<PathBuf> {
+    let inside = copy.join(STORE_DIR);
+    if inside.is_dir() {
+        return Ok(inside);
+    }
+
+    if !copy.is_dir() {
+        return Err(Error::stopped(format!(
+            "폴더가 없습니다: {}",
+            win::show_path(copy)
+        )));
+    }
+
+    let is_copy = |dir: &PathBuf| project_at(&dir.join(STORE_DIR)).is_some();
+    let items = items_in(copy)?.into_iter().flatten().flatten();
+    let mut found: Vec<PathBuf> = items.map(|item| item.path()).filter(is_copy).collect();
+    if found.is_empty() {
+        return Ok(copy.to_path_buf());
+    }
+
+    found.sort();
+    let quote = |path: &Path| quote_for_shell(win::show_path(path));
+    let command = |path: &PathBuf| format!("sm clone {} {}", quote(path), quote(target));
+    Err(Error::stopped(format!(
+        "이 폴더는 사본이 아니라 사본이 들어 있는 폴더입니다: {}\n\
+         되살릴 사본을 골라 다시 실행하세요.{}",
+        win::show_path(copy),
+        list_lines(found.iter().map(command))
+    )))
+}
+
 fn items_in(dir: &Path) -> Result<Option<std::fs::ReadDir>> {
     match std::fs::read_dir(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -168,7 +213,7 @@ fn refuse_other_files(place: &Path) -> Result<()> {
         if !name.eq_ignore_ascii_case(STORE_DIR) {
             return Err(Error::stopped(format!(
                 "사본을 넣을 폴더에 다른 파일이나 폴더가 있어서 백업하지 않았습니다: {}\n  {}\n\
-                 백업할 다른 폴더를 고르세요.",
+                 이 파일이나 폴더를 다른 곳으로 옮기고 다시 실행하거나, 백업할 다른 폴더를 고르세요.",
                 win::show_path(place),
                 name.display()
             )));

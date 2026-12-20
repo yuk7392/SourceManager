@@ -286,3 +286,67 @@ fn a_failed_clone_takes_back_only_the_folders_it_made() {
     assert!(clone(&copy, &target).is_err());
     assert_eq!(names_in(&target), Vec::<String>::new());
 }
+
+#[test]
+fn a_folder_that_holds_copies_is_told_from_a_copy() {
+    let place = Place::new("copies-above");
+    place.write("a", "1");
+    place.commit("1");
+    let usb = place.beside("my usb");
+    let target = place.beside("cloned");
+    let refused = clone(&usb, &target).unwrap_err().message;
+    assert_eq!(refused, format!("폴더가 없습니다: {}", plain(&usb)));
+    let copy = backup(&place.repo(), &usb).unwrap().place;
+    fs::create_dir(usb.join("other")).unwrap();
+    let refused = clone(&usb, &target).unwrap_err().message;
+    let command = format!(
+        "\n  sm clone \"{}\" {}",
+        plain(&copy),
+        sourcemanager::wpath::quote_for_shell(plain(&target))
+    );
+    assert!(refused.ends_with(&command), "{refused}");
+    assert!(!target.exists());
+    assert!(clone(&usb.join("other"), &target).is_err());
+    clone(&copy.join(".sm"), &target).unwrap();
+}
+
+#[test]
+fn a_backup_into_the_copy_itself_goes_on_there() {
+    let place = Place::new("copies-itself");
+    place.write("a", "1");
+    place.commit("1");
+    let usb = place.beside("usb");
+    let copy = backup(&place.repo(), &usb).unwrap().place;
+    place.write("a", "2");
+    place.commit("2");
+    let outcome = backup(&place.repo(), &copy).unwrap();
+    assert_eq!(outcome.place, copy);
+    assert!(!outcome.is_new);
+    assert_eq!(names_in(&copy), [".sm"]);
+    let renamed = place.beside("renamed copy");
+    fs::rename(&copy, &renamed).unwrap();
+    assert_eq!(backup(&place.repo(), &renamed).unwrap().place, renamed);
+    fs::write(renamed.join("notes"), "mine").unwrap();
+    let refused = backup(&place.repo(), &renamed).unwrap_err().message;
+    assert!(refused.contains("\n  notes\n"), "{refused}");
+    assert!(refused.contains("옮기고 다시 실행"), "{refused}");
+    fs::remove_file(renamed.join("notes")).unwrap();
+    backup(&place.repo(), &renamed).unwrap();
+    let other = Place::new("copies-itself-other");
+    other.write("b", "1");
+    other.commit("1");
+    let outcome = backup(&other.repo(), &renamed).unwrap();
+    assert_eq!(outcome.place.parent(), Some(renamed.as_path()));
+}
+
+#[test]
+fn an_empty_name_is_not_a_folder() {
+    let place = Place::new("copies-empty-name");
+    let nowhere = Path::new("");
+    let refused = backup(&place.repo(), nowhere).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Usage, "{refused}");
+    for (copy, target) in [(nowhere, &*place.root), (&*place.root, nowhere)] {
+        let refused = clone(copy, target).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Usage, "{refused}");
+    }
+}

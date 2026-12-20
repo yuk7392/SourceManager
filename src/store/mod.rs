@@ -47,6 +47,10 @@ pub enum JournalState {
     Damaged,
 }
 
+pub fn project_at(root: &Path) -> Option<ProjectId> {
+    read_format(&Layout::new(root).ok()?).ok()
+}
+
 pub struct Location {
     layout: Layout,
     project: ProjectId,
