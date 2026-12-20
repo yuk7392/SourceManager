@@ -268,6 +268,18 @@ fn wide_null(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
+fn is_directory(attributes: u32) -> bool {
+    attributes & ATTRIBUTE_DIRECTORY != 0
+}
+
+fn is_link(attributes: u32) -> bool {
+    attributes & ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn is_readonly(attributes: u32) -> bool {
+    attributes & ATTRIBUTE_READONLY != 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfo {
     pub size: u64,
@@ -282,11 +294,11 @@ pub struct FileInfo {
 
 impl FileInfo {
     pub fn is_dir(&self) -> bool {
-        self.attributes & ATTRIBUTE_DIRECTORY != 0
+        is_directory(self.attributes)
     }
 
     pub fn is_reparse_point(&self) -> bool {
-        self.attributes & ATTRIBUTE_REPARSE_POINT != 0
+        is_link(self.attributes)
     }
 }
 
@@ -300,7 +312,7 @@ pub fn file_info(file: &File) -> io::Result<FileInfo> {
     let basic = basic_info(file)?;
 
     let mut reparse_tag = 0;
-    if identity.attributes & ATTRIBUTE_REPARSE_POINT != 0 {
+    if is_link(identity.attributes) {
         let mut attribute_and_tag = [0u32; 2];
         checked(unsafe {
             GetFileInformationByHandleEx(
@@ -351,11 +363,11 @@ pub struct DirEntry {
 
 impl DirEntry {
     pub fn is_dir(&self) -> bool {
-        self.attributes & ATTRIBUTE_DIRECTORY != 0
+        is_directory(self.attributes)
     }
 
     pub fn is_reparse_point(&self) -> bool {
-        self.attributes & ATTRIBUTE_REPARSE_POINT != 0
+        is_link(self.attributes)
     }
 }
 
@@ -483,7 +495,6 @@ fn parse_dir_entries(bytes: &[u8], entries: &mut Vec<DirEntry>) {
         let name = wpath::from_wide(&name);
         if name != b"." && name != b".." {
             let attributes = u32_at(start + 56);
-            let is_reparse_point = attributes & ATTRIBUTE_REPARSE_POINT != 0;
             entries.push(DirEntry {
                 name,
                 size: u64_at(start + 40),
@@ -491,7 +502,7 @@ fn parse_dir_entries(bytes: &[u8], entries: &mut Vec<DirEntry>) {
                 change_time: u64_at(start + 32) as i64,
                 file_id: u64_at(start + 96),
                 attributes,
-                reparse_tag: if is_reparse_point {
+                reparse_tag: if is_link(attributes) {
                     u32_at(start + 64)
                 } else {
                     0
@@ -514,7 +525,7 @@ fn list_dir_without_ids(path: &Path) -> io::Result<Vec<DirEntry>> {
         let metadata = item.metadata()?;
         let kind = metadata.file_type();
         let mut reparse_tag = 0;
-        if metadata.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0 {
+        if is_link(metadata.file_attributes()) {
             let opened = open_for_info(&item.path());
             reparse_tag = match opened.and_then(|file| file_info(&file)) {
                 Ok(info) => info.reparse_tag,
@@ -623,17 +634,17 @@ fn rename_open_file_legacy(file: &File, target: &Path, replace: bool) -> io::Res
     wide.pop();
     let mut previous_attributes = None;
     if replace
-        && let Ok(attributes) = attributes(target)
-        && attributes & ATTRIBUTE_READONLY != 0
+        && let Ok(current) = attributes(target)
+        && is_readonly(current)
     {
-        set_attributes(target, attributes & !ATTRIBUTE_READONLY)?;
-        previous_attributes = Some(attributes);
+        set_attributes(target, current & !ATTRIBUTE_READONLY)?;
+        previous_attributes = Some(current);
     }
 
     let (buffer, size) = rename_buffer(replace as u32, &wide);
     let renamed = set_info(file, CLASS_RENAME, &buffer, size);
-    if let (Err(_), Some(attributes)) = (&renamed, previous_attributes) {
-        let _ = set_attributes(target, attributes);
+    if let (Err(_), Some(previous)) = (&renamed, previous_attributes) {
+        let _ = set_attributes(target, previous);
     }
 
     renamed
@@ -661,8 +672,8 @@ pub fn delete_open_file(file: &File) -> io::Result<()> {
 
 fn delete_open_file_legacy(file: &File) -> io::Result<()> {
     let basic = basic_info(file)?;
-    let is_readonly = basic.attributes & ATTRIBUTE_READONLY != 0;
-    if is_readonly {
+    let was_readonly = is_readonly(basic.attributes);
+    if was_readonly {
         set_open_file_attributes(file, basic.attributes & !ATTRIBUTE_READONLY)?;
     }
 
@@ -675,7 +686,7 @@ fn delete_open_file_legacy(file: &File) -> io::Result<()> {
             1,
         )
     });
-    if deleted.is_err() && is_readonly {
+    if deleted.is_err() && was_readonly {
         let _ = set_open_file_attributes(file, basic.attributes);
     }
 
