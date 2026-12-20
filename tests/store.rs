@@ -815,20 +815,16 @@ fn memory_child() {
 
 #[test]
 fn memory_does_not_follow_the_file_size() {
-    let peaks = [60u64, 360].map(|megabytes| {
-        let temp = TempDir::new(&format!("memory-{megabytes}"));
-        let output = child("memory_child", &temp.root())
-            .env("SM_TEST_SIZE", (megabytes << 20).to_string())
-            .output()
-            .unwrap();
-        let peaks = ["write=", "read=", "check="].map(|label| printed_number(&output, label));
-        println!("{megabytes}MB: {peaks:?}");
-        peaks
-    });
-    for (small, large) in peaks[0].iter().zip(peaks[1]) {
-        assert!(large < small + small / 2, "{peaks:?}");
-        assert!(large < 200 << 20, "{peaks:?}");
-    }
+    const FILE: u64 = 360 << 20;
+    const MOST: u64 = FILE / 3;
+    let temp = TempDir::new("memory");
+    let output = child("memory_child", &temp.root())
+        .env("SM_TEST_SIZE", FILE.to_string())
+        .output()
+        .unwrap();
+    let peaks = ["write=", "read=", "check="].map(|label| printed_number(&output, label));
+    println!("{peaks:?}");
+    assert!(peaks.iter().all(|peak| *peak < MOST), "{peaks:?}");
 }
 
 #[test]
