@@ -52,7 +52,7 @@ fn locked_files_stop_a_command_before_anything_changes() {
         open_sharing(&place, "only main", SHARE_READ),
     ];
     let refused = place.repo().switch("b", false).unwrap_err().message;
-    for name in ["dir/03", "dir/17", "only main"] {
+    for name in ["dir/03", "dir/17", "\"only main\""] {
         assert!(refused.contains(&format!("\n  {name}")), "{refused}");
     }
 
