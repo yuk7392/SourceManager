@@ -1,0 +1,21 @@
+[package]
+name = "sourcemanager"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+failpoints = []
+
+[[bin]]
+name = "sm"
+path = "src/bin/sm/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
