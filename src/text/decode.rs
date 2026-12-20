@@ -11,7 +11,17 @@ pub enum Encoding {
     Utf16Le,
     Utf16Be,
     Cp949,
+    Unknown,
     Binary,
+}
+
+impl Encoding {
+    pub fn splits_into_lines(self) -> bool {
+        match self {
+            Self::Utf8 | Self::Utf8Bom | Self::Cp949 | Self::Unknown => true,
+            Self::Utf16Le | Self::Utf16Be | Self::Binary => false,
+        }
+    }
 }
 
 pub fn detect(data: &[u8]) -> Encoding {
@@ -28,13 +38,13 @@ pub fn detect(data: &[u8]) -> Encoding {
     } else if win::is_valid_in_code_page(CODE_PAGE_KOREAN, data) {
         Encoding::Cp949
     } else {
-        Encoding::Binary
+        Encoding::Unknown
     }
 }
 
 pub fn decode(data: &[u8], encoding: Encoding) -> String {
     match encoding {
-        Encoding::Utf8 | Encoding::Binary => lossy_utf8(data),
+        Encoding::Utf8 | Encoding::Unknown | Encoding::Binary => lossy_utf8(data),
         Encoding::Utf8Bom => lossy_utf8(data.strip_prefix(UTF8_BOM).unwrap_or(data)),
         Encoding::Utf16Le => decode_utf16(
             data.strip_prefix(UTF16_LE_BOM).unwrap_or(data),
@@ -78,7 +88,7 @@ mod tests {
 
     #[test]
     fn detects_in_the_agreed_order() {
-        let cases: [(&[u8], Encoding); 15] = [
+        let cases: [(&[u8], Encoding); 18] = [
             (b"", Encoding::Utf8),
             (b"plain\r\n", Encoding::Utf8),
             ("한글".as_bytes(), Encoding::Utf8),
@@ -90,14 +100,33 @@ mod tests {
             (HANGUL_CP949, Encoding::Cp949),
             (EXTENDED_CP949, Encoding::Cp949),
             (b"\xC7\xD1\0", Encoding::Binary),
-            (b"\xC7", Encoding::Binary),
-            (b"\xC7\xD1\xB1", Encoding::Binary),
-            (b"\xC7\x20", Encoding::Binary),
+            (b"\xC7", Encoding::Unknown),
+            (b"caf\xE9\n", Encoding::Unknown),
+            (b"\xC7\xD1\n\xFF\n", Encoding::Unknown),
+            (b"a\xFF\0", Encoding::Binary),
+            (b"\xC7\xD1\xB1", Encoding::Unknown),
+            (b"\xC7\x20", Encoding::Unknown),
             (b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR", Encoding::Binary),
         ];
 
         for (data, expected) in cases {
             assert_eq!(detect(data), expected, "{data:02X?}");
+        }
+    }
+
+    #[test]
+    fn only_single_byte_newlines_make_lines() {
+        for encoding in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Cp949,
+            Encoding::Unknown,
+        ] {
+            assert!(encoding.splits_into_lines(), "{encoding:?}");
+        }
+
+        for encoding in [Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Binary] {
+            assert!(!encoding.splits_into_lines(), "{encoding:?}");
         }
     }
 
@@ -116,6 +145,7 @@ mod tests {
     fn broken_text_is_marked_instead_of_failing() {
         assert_eq!(decode(b"a\xFFb", Encoding::Utf8), "a\u{FFFD}b");
         assert_eq!(decode(b"a\xFFb", Encoding::Binary), "a\u{FFFD}b");
+        assert_eq!(decode(b"a\xFFb", Encoding::Unknown), "a\u{FFFD}b");
         assert_eq!(
             decode(b"\xFF\xFE\x00\xD8a\0z", Encoding::Utf16Le),
             "\u{FFFD}a\u{FFFD}"

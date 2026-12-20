@@ -83,21 +83,27 @@ struct Labels<'a> {
 impl<'a> Labels<'a> {
     fn for_file(ours: &[u8], theirs: &[u8], our_label: &'a str, their_label: &'a str) -> Self {
         let is_plain = our_label.is_ascii() && their_label.is_ascii();
-        let is_cp949 = |side: &[u8]| detect(side) == Encoding::Cp949;
-        if is_plain || !is_cp949(ours) && !is_cp949(theirs) {
-            return Self {
-                ours: our_label.as_bytes().into(),
-                theirs: their_label.as_bytes().into(),
-            };
-        }
-
-        let encoded = |label: &str, substitute: &'static str| {
-            win::encode_code_page(CODE_PAGE_KOREAN, label)
-                .map_or(substitute.as_bytes().into(), Cow::Owned)
+        let sides = if is_plain {
+            [Encoding::Utf8; 2]
+        } else {
+            [detect(ours), detect(theirs)]
         };
+        let written = |label: &'a str, substitute: &'static str| -> Cow<'a, [u8]> {
+            if label.is_ascii() {
+                label.as_bytes().into()
+            } else if sides.contains(&Encoding::Unknown) {
+                substitute.as_bytes().into()
+            } else if sides.contains(&Encoding::Cp949) {
+                win::encode_code_page(CODE_PAGE_KOREAN, label)
+                    .map_or(substitute.as_bytes().into(), Cow::Owned)
+            } else {
+                label.as_bytes().into()
+            }
+        };
+
         Self {
-            ours: encoded(our_label, "ours"),
-            theirs: encoded(their_label, "theirs"),
+            ours: written(our_label, "ours"),
+            theirs: written(their_label, "theirs"),
         }
     }
 }
@@ -561,6 +567,33 @@ mod tests {
             decode(&content, Encoding::Cp949),
             "한글\n<<<<<<< ours\nb\n=======\nc\n>>>>>>> theirs\n"
         );
+    }
+
+    #[test]
+    fn a_broken_byte_keeps_the_merge_and_plain_labels() {
+        let file = |first: &[u8], last: &[u8]| -> Vec<u8> {
+            let lines = HANGUL.repeat(20);
+            [first, &lines, b"\xFF\n", &lines, last].concat()
+        };
+        let base = file(b"a\n", b"z\n");
+        assert!(detect(&base).splits_into_lines());
+        let ours = file(b"A\n", b"z\n");
+        let theirs = file(b"a\n", b"Z\n");
+        let merged = merge_lines(&base, &ours, &theirs, "로그인", "기능추가");
+        assert_eq!(merged.conflicts, 0);
+        assert_eq!(merged.content, file(b"A\n", b"Z\n"));
+
+        let theirs = file(b"B\n", b"z\n");
+        let merged = merge_lines(&base, &ours, &theirs, "로그인", "topic");
+        assert!(
+            merged
+                .content
+                .starts_with(b"<<<<<<< ours\nA\n=======\nB\n>>>>>>> topic\n")
+        );
+
+        let merged = merge_lines(b"", HANGUL, b"\xFF\n", "로그인", "기능추가");
+        assert!(merged.content.starts_with(b"<<<<<<< ours\n"));
+        assert!(merged.content.ends_with(b">>>>>>> theirs\n"));
     }
 
     #[test]
