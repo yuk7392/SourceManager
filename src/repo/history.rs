@@ -164,10 +164,9 @@ pub fn branch_names(state: &State) -> HashMap<Id, Vec<String>> {
     names
 }
 
-pub fn ancestors(
-    store: &Store,
-    starts: impl IntoIterator<Item = Id>,
-) -> Result<HashMap<Id, Vec<Id>>> {
+pub type Ancestors = HashMap<Id, Vec<Id>>;
+
+pub fn ancestors(store: &Store, starts: impl IntoIterator<Item = Id>) -> Result<Ancestors> {
     let mut found = HashMap::new();
     let mut waiting: Vec<Id> = starts.into_iter().collect();
     while let Some(id) = waiting.pop() {
@@ -183,19 +182,13 @@ pub fn ancestors(
     Ok(found)
 }
 
-pub fn merge_bases(store: &Store, ours: Id, theirs: Id) -> Result<Vec<Id>> {
-    let our_ancestors = ancestors(store, [ours])?;
-    let their_ancestors = ancestors(store, [theirs])?;
-    let common = || {
-        our_ancestors
-            .iter()
-            .filter(|(id, _)| their_ancestors.contains_key(id))
-    };
+pub fn merge_bases(ours: &Ancestors, theirs: &Ancestors) -> Vec<Id> {
+    let common = || ours.iter().filter(|(id, _)| theirs.contains_key(id));
     let passed: HashSet<&Id> = common().flat_map(|(_, parents)| parents).collect();
     let mut bases: Vec<Id> = common()
         .map(|(id, _)| *id)
         .filter(|id| !passed.contains(id))
         .collect();
     bases.sort();
-    Ok(bases)
+    bases
 }

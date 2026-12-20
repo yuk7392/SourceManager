@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::history::merge_bases;
+use super::history::{Ancestors, ancestors, merge_bases};
 use super::tree_of;
 use crate::store::{Conflict, Id, Ref, Store, Writer, parallel_map};
 use crate::text::decode::{Encoding, detect};
@@ -201,15 +201,25 @@ fn refuse_name_clashes(
     )))
 }
 
-pub fn base_tree(folder: &Folder, writer: &Writer, ours: Id, theirs: Id) -> Result<Id> {
-    let bases = merge_bases(writer, ours, theirs)?;
+pub fn base_tree(
+    folder: &Folder,
+    writer: &Writer,
+    ours: &Ancestors,
+    theirs: &Ancestors,
+) -> Result<Id> {
+    let bases = merge_bases(ours, theirs);
     let Some((&first, others)) = bases.split_first() else {
         return Ok(Id::NONE);
     };
     let first_tree = tree_of(writer, first)?;
     let mut tree = first_tree;
     for &other in others {
-        let older = base_tree(folder, writer, first, other)?;
+        let older = base_tree(
+            folder,
+            writer,
+            &ancestors(writer, [first])?,
+            &ancestors(writer, [other])?,
+        )?;
         let labels = Labels {
             ours: "base 1",
             theirs: "base 2",
