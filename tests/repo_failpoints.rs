@@ -693,3 +693,41 @@ fn a_clone_that_fails_takes_back_only_its_own() {
 
     assert!(refused >= 12 && kept >= 5, "{refused} {kept}");
 }
+
+#[test]
+fn putting_back_gives_every_folder_the_access_it_had() {
+    for is_replaced in [false, true] {
+        for access in ["moved in", "narrowed"] {
+            let place = Place::new("failed-moved");
+            let_others_read(&place.root);
+            let private = place.path("priv");
+            place.write("x", "1");
+            place.commit("0");
+            place.repo().switch_to_new("b").unwrap();
+            place.write("x", "2");
+            if is_replaced {
+                place.write("priv", "a file");
+            }
+
+            place.commit("b");
+            place.repo().switch("main", false).unwrap();
+            let outer = place.beside("outer");
+            fs::create_dir(&outer).unwrap();
+            keep_to_oneself(&outer);
+            fs::create_dir(outer.join("priv")).unwrap();
+            fs::write(outer.join("priv").join("a"), "1").unwrap();
+            fs::rename(outer.join("priv"), &private).unwrap();
+            place.commit("1");
+            if access == "narrowed" {
+                keep_to_oneself(&private);
+            }
+
+            let before = access_of(&private);
+            let picture = place.picture();
+            let end = run_child(&place, "switch", &[("SM_PLACE_FAILS", "1")]);
+            assert!(matches!(end, End::Refused(_)), "{end:?}");
+            assert_same(&place.picture(), &picture, "put back");
+            assert!(access_of(&private) == before, "{is_replaced} {access}");
+        }
+    }
+}

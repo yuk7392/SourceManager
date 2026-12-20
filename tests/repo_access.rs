@@ -80,3 +80,111 @@ fn rights_that_reach_only_one_level_are_followed() {
     place.repo().switch("main", false).unwrap();
     assert_like_files_made_in_place(&place, "one level");
 }
+
+fn without_private(name: &str, files: &[&str]) -> Place {
+    let place = Place::new(name);
+    place.write("x", "1");
+    place.commit("0");
+    place.repo().create_branch("b", None).unwrap();
+    for file in files {
+        place.write(file, "1");
+    }
+
+    place.commit("1");
+    let_others_read(&place.root);
+    place
+}
+
+#[test]
+fn a_folder_with_its_own_access_stays_when_it_is_emptied() {
+    type Command<'a> = (&'a str, &'a dyn Fn(&Repo));
+    let commands: [Command; 2] = [
+        ("switch", &|repo| drop(repo.switch("b", false).unwrap())),
+        ("restore", &|repo| {
+            drop(repo.restore(&[wpath("")], Some("b")).unwrap());
+        }),
+    ];
+    for (name, command) in commands {
+        let place = without_private("access-own", &["private/in/a", "plain/a"]);
+        let private = place.path("private");
+        keep_to_oneself(&private);
+        let before = [access_of(&private), access_of(&place.path("private/in"))];
+        let wanted = access_of_new_file(&place.path("private/in"));
+        command(&place.repo());
+        assert!(!place.path("plain").exists(), "{name}");
+        assert!(!place.path("private/in").exists(), "{name}");
+        assert!(access_of(&private) == before[0], "{name}");
+        for round in ["undo", "redo", "undo"] {
+            let repo = place.repo();
+            let _ = match round {
+                "undo" => repo.undo(false).unwrap(),
+                _ => repo.redo(false).unwrap(),
+            };
+            assert!(access_of(&private) == before[0], "{name} {round}");
+        }
+
+        let after = [access_of(&private), access_of(&place.path("private/in"))];
+        assert!(after == before, "{name}");
+        assert!(access_of(&place.path("private/in/a")) == wanted, "{name}");
+    }
+}
+
+fn move_in_a_private_folder(place: &Place, name: &str) {
+    let outer = place.beside("outer");
+    fs::create_dir(&outer).unwrap();
+    keep_to_oneself(&outer);
+    fs::create_dir(outer.join("moved")).unwrap();
+    fs::write(outer.join("moved").join("a"), "1").unwrap();
+    fs::rename(outer.join("moved"), place.path(name)).unwrap();
+}
+
+#[test]
+fn a_folder_moved_in_with_its_access_stays_when_it_is_emptied() {
+    let place = without_private("access-moved", &["y"]);
+    move_in_a_private_folder(&place, "priv");
+    place.commit("2");
+    let before = access_of(&place.path("priv"));
+    place.repo().switch("b", false).unwrap();
+    assert!(access_of(&place.path("priv")) == before);
+    place.repo().undo(false).unwrap();
+    assert!(access_of(&place.path("priv")) == before);
+    assert_eq!(place.read("priv/a"), "1");
+}
+
+#[test]
+fn a_folder_with_the_usual_access_goes_when_it_is_emptied() {
+    let grants = [
+        "*S-1-5-32-545:(OI)(CI)RX",
+        "*S-1-3-0:(OI)(CI)(IO)F",
+        "*S-1-1-0:(CI)RX",
+        "*S-1-1-0:(OI)(CI)(NP)RX",
+        "*S-1-5-11:(OI)(CI)(IO)(GR,GE)",
+    ];
+    for grant in grants {
+        let place = without_private("access-usual", &["plain/in/a", "other/a"]);
+        fs::remove_dir_all(place.path("plain")).unwrap();
+        fs::remove_dir_all(place.path("other")).unwrap();
+        icacls(&place.root, &["/grant", grant]);
+        place.repo().restore(&[wpath("")], None).unwrap();
+        place.repo().switch("b", false).unwrap();
+        assert!(!place.path("plain").exists(), "{grant}");
+        assert!(!place.path("other").exists(), "{grant}");
+        let tmp = place.root.join(".sm").join("tmp");
+        assert_eq!(fs::read_dir(tmp).unwrap().count(), 0, "{grant}");
+    }
+}
+
+#[test]
+fn a_file_takes_the_place_of_an_emptied_folder_with_its_own_access() {
+    let place = without_private("access-replaced", &["private/a"]);
+    place.repo().switch("b", false).unwrap();
+    place.write("private", "a file");
+    place.commit("2");
+    place.repo().switch("main", false).unwrap();
+    keep_to_oneself(&place.path("private"));
+    let before = place.picture();
+    place.repo().switch("b", false).unwrap();
+    assert_eq!(place.read("private"), "a file");
+    place.repo().undo(false).unwrap();
+    assert_same(&place.picture(), &before, "undo");
+}

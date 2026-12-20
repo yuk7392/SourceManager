@@ -24,6 +24,7 @@ const SELF_RELATIVE: u16 = 0x8000;
 const TO_FILES: u8 = 0x1;
 const TO_FOLDERS: u8 = 0x2;
 const ONCE: u8 = 0x4;
+const ONLY_INSIDE: u8 = 0x8;
 const INHERITED: u8 = 0x10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +125,38 @@ impl Access {
         self.passed_on() == other.passed_on() && !self.passes_on_once()
     }
 
-    pub fn is_all_inherited(&self) -> bool {
+    fn is_like(&self, other: &Self) -> bool {
+        self.control & PROTECTED == other.control & PROTECTED && self.list == other.list
+    }
+
+    fn is_handed_down_from(&self, above: &Self) -> bool {
+        const PASSING: u8 = TO_FILES | TO_FOLDERS | ONCE | ONLY_INSIDE;
+        let (Some(own), Some(above)) = (&self.list, &above.list) else {
+            return false;
+        };
+        let is_handed_down = |(own, above): (&Vec<u8>, &Vec<u8>)| {
+            above[1] & PASSING == TO_FILES | TO_FOLDERS
+                && own[1] == TO_FILES | TO_FOLDERS | INHERITED
+                && own[0] == above[0]
+                && own[2..] == above[2..]
+        };
         self.control & PROTECTED == 0
-            && self.list.is_some()
-            && self.entries().all(|entry| entry[1] & INHERITED != 0)
+            && !own.entries.is_empty()
+            && own.entries.len() == above.entries.len()
+            && own.entries.iter().zip(&above.entries).all(is_handed_down)
+    }
+
+    fn of_new_folder_under(&self, new_tmp_path: NewTmpPath) -> io::Result<Self> {
+        let upper = new_tmp_path();
+        let inner = upper.join("new");
+        fs::create_dir(&upper)?;
+        let access = self
+            .keep_on(&upper)
+            .and_then(|()| fs::create_dir(&inner))
+            .and_then(|()| Self::of(&inner));
+        let _ = fs::remove_dir(&inner);
+        let _ = fs::remove_dir(&upper);
+        access
     }
 
     fn keep_on(&self, path: &Path) -> io::Result<()> {
@@ -140,8 +169,69 @@ impl Access {
         own.put_on(path)
     }
 
-    pub fn put_on(&self, path: &Path) -> io::Result<()> {
+    pub fn give_back_to(&self, path: &Path) -> io::Result<()> {
+        if Self::of(path)? == *self {
+            return Ok(());
+        }
+
+        self.put_on(path)
+    }
+
+    fn put_on(&self, path: &Path) -> io::Result<()> {
         win::set_access(path, &self.pack())
+    }
+}
+
+pub struct FolderRights<'a> {
+    folder: &'a Folder,
+    new_tmp_path: NewTmpPath<'a>,
+    known: HashMap<WPath, Option<Access>>,
+    of_new: Vec<(Access, Access)>,
+}
+
+impl<'a> FolderRights<'a> {
+    pub fn new(folder: &'a Folder, new_tmp_path: NewTmpPath<'a>) -> Self {
+        Self {
+            folder,
+            new_tmp_path,
+            known: HashMap::new(),
+            of_new: Vec::new(),
+        }
+    }
+
+    fn known(&mut self, dir: &WPath) -> Option<Access> {
+        let read = || Access::of(&self.folder.path(dir)).ok();
+        self.known.entry(dir.clone()).or_insert_with(read).clone()
+    }
+
+    pub fn of(&mut self, dir: &WPath) -> Result<Option<Access>> {
+        let path = self.folder.path(dir);
+        match Access::of(&path) {
+            Ok(access) => Ok(Some(access)),
+            Err(_) if self.known(&WPath::root()).is_none() => Ok(None),
+            Err(error) => Err(Error::at_path(&path, &error)),
+        }
+    }
+
+    pub fn is_own(&mut self, dir: &WPath, access: &Access) -> bool {
+        let Some(above) = dir.parent().and_then(|above| self.known(&above)) else {
+            return true;
+        };
+        if access.is_handed_down_from(&above) {
+            return false;
+        }
+
+        let mut known = self.of_new.iter();
+        if let Some((_, new)) = known.find(|(known, _)| *known == above) {
+            return !access.is_like(new);
+        }
+
+        let Ok(new) = above.of_new_folder_under(self.new_tmp_path) else {
+            return true;
+        };
+        let is_own = !access.is_like(&new);
+        self.of_new.push((above, new));
+        is_own
     }
 }
 
@@ -301,8 +391,25 @@ mod tests {
         assert!(!access(0, &[(1, 1), (3, 2)]).passes_on_like(&common));
         let once = access(0, &[(7, 1)]);
         assert!(!once.passes_on_like(&once));
-        assert!(access(0, &[(0x13, 1)]).is_all_inherited());
-        assert!(!access(PROTECTED, &[(0x13, 1)]).is_all_inherited());
-        assert!(!access(0, &[(0x13, 1), (0, 1)]).is_all_inherited());
+    }
+
+    #[test]
+    fn plainly_inherited_access_is_told_from_the_rest() {
+        let above = access(0, &[(3, 1), (0x13, 2)]);
+        let is_plain = |child: Access| child.is_handed_down_from(&above);
+        assert!(is_plain(access(0, &[(0x13, 1), (0x13, 2)])));
+        assert!(!is_plain(access(PROTECTED, &[(0x13, 1), (0x13, 2)])));
+        assert!(!is_plain(access(0, &[(0x13, 1), (3, 2)])));
+        assert!(!is_plain(access(0, &[(0x13, 1), (0x13, 3)])));
+        assert!(!is_plain(access(0, &[(0x13, 1)])));
+        assert!(!is_plain(access(0, &[])));
+        for flags in [0, 1, 2, 7, 0xB] {
+            let above = access(0, &[(flags, 1)]);
+            assert!(!access(0, &[(0x13, 1)]).is_handed_down_from(&above));
+        }
+
+        let nothing = access(0, &[]);
+        assert!(!nothing.is_handed_down_from(&nothing));
+        assert!(!nothing.is_like(&access(0, &[(0x13, 1)])));
     }
 }

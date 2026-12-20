@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::access::{Access, Shelters};
+use super::access::{Access, FolderRights, Shelters};
 use super::dirs::{Place, Surroundings};
 use super::failpoint;
 use super::folder::{Folder, KEPT_ATTRIBUTES, now};
@@ -387,7 +387,7 @@ impl<'a> Held<'a> {
         source: &Store,
         new_tmp_path: NewTmpPath,
     ) -> std::result::Result<(), ApplyError> {
-        self.carry_out().map_err(|error| ApplyError {
+        self.carry_out(new_tmp_path).map_err(|error| ApplyError {
             error,
             is_restored: self.restore(source, new_tmp_path).is_ok(),
         })
@@ -445,7 +445,7 @@ impl<'a> Held<'a> {
         .collect()
     }
 
-    fn carry_out(&mut self) -> Result<()> {
+    fn carry_out(&mut self, new_tmp_path: NewTmpPath) -> Result<()> {
         self.for_each(
             |item| item.step.is_removal(),
             |item| {
@@ -454,8 +454,9 @@ impl<'a> Held<'a> {
                 Ok(())
             },
         )?;
-        self.remove_emptied_dirs();
-        self.remove_empty_dirs_in_the_way()?;
+        let mut rights = FolderRights::new(self.folder, new_tmp_path);
+        self.remove_emptied_dirs(&mut rights);
+        self.remove_empty_dirs_in_the_way(&mut rights)?;
         self.make_wanted_dirs()?;
         self.for_each(
             |item| item.step.after.is_some(),
@@ -500,7 +501,7 @@ impl<'a> Held<'a> {
         Ok(())
     }
 
-    fn remove_emptied_dirs(&mut self) {
+    fn remove_emptied_dirs(&mut self, rights: &mut FolderRights) {
         let mut needed = HashSet::new();
         let mut by_depth: BTreeMap<usize, BTreeSet<WPath>> = BTreeMap::new();
         for item in &self.items {
@@ -532,8 +533,16 @@ impl<'a> Held<'a> {
                 }
 
                 let path = self.folder.path(&dir);
-                let access = own_access(&path);
-                if fs::remove_dir(&path).is_err() {
+                let is_empty = fs::read_dir(&path).is_ok_and(|mut items| items.next().is_none());
+                if !is_empty {
+                    continue;
+                }
+
+                let Ok(access) = rights.of(&dir) else {
+                    continue;
+                };
+                let is_own = |access| rights.is_own(&dir, access);
+                if access.as_ref().is_some_and(is_own) || fs::remove_dir(&path).is_err() {
                     continue;
                 }
 
@@ -547,7 +556,7 @@ impl<'a> Held<'a> {
         }
     }
 
-    fn remove_empty_dirs_in_the_way(&mut self) -> Result<()> {
+    fn remove_empty_dirs_in_the_way(&mut self, rights: &mut FolderRights) -> Result<()> {
         for top in std::mem::take(&mut self.empty_dirs_in_the_way) {
             let mut found = vec![top];
             let mut next = 0;
@@ -565,7 +574,11 @@ impl<'a> Held<'a> {
 
             for dir in found.into_iter().rev() {
                 let path = self.folder.path(&dir);
-                let access = own_access(&path);
+                if !path.is_dir() {
+                    continue;
+                }
+
+                let access = rights.of(&dir)?;
                 match fs::remove_dir(&path) {
                     Ok(()) => {
                         self.log.removed.push((dir, access));
@@ -646,7 +659,7 @@ impl<'a> Held<'a> {
             let path = self.folder.path(&dir);
             match fs::create_dir(&path) {
                 Ok(()) => access
-                    .map_or(Ok(()), |access| access.put_on(&path))
+                    .map_or(Ok(()), |access| access.give_back_to(&path))
                     .map_err(self.at(&dir))?,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(self.at(&dir)(error)),
@@ -710,11 +723,6 @@ impl Drop for Held<'_> {
             }
         }
     }
-}
-
-fn own_access(dir: &Path) -> Option<Access> {
-    let access = Access::of(dir).ok()?;
-    (!access.is_all_inherited()).then_some(access)
 }
 
 fn write_new_file(store: &Store, tmp: &Path, path: &Path, value: FileValue) -> Result<File> {
