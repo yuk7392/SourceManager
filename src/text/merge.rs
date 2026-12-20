@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
+use super::decode::{Encoding, detect};
 use super::diff::{Change, Goal, find_changes, has_words, split_lines};
+use crate::win::{self, CODE_PAGE_KOREAN};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Merged {
@@ -20,6 +23,7 @@ pub fn merge_lines(
         ours: split_lines(ours),
         theirs: split_lines(theirs),
     };
+    let labels = Labels::for_file(ours, theirs, our_label, their_label);
     let segments = join_close_conflicts(align(&versions), &versions);
     let mut content = Vec::with_capacity(ours.len().max(theirs.len()));
     let mut conflicts = 0;
@@ -34,12 +38,39 @@ pub fn merge_lines(
             }
             Kind::Conflict => {
                 conflicts += 1;
-                append_conflict(&mut content, &versions, segment, our_label, their_label);
+                append_conflict(&mut content, &versions, segment, &labels);
             }
         }
     }
 
     Merged { content, conflicts }
+}
+
+struct Labels<'a> {
+    ours: Cow<'a, [u8]>,
+    theirs: Cow<'a, [u8]>,
+}
+
+impl<'a> Labels<'a> {
+    fn for_file(ours: &[u8], theirs: &[u8], our_label: &'a str, their_label: &'a str) -> Self {
+        let is_plain = our_label.is_ascii() && their_label.is_ascii();
+        let is_cp949 = |side: &[u8]| detect(side) == Encoding::Cp949;
+        if is_plain || !is_cp949(ours) && !is_cp949(theirs) {
+            return Self {
+                ours: our_label.as_bytes().into(),
+                theirs: their_label.as_bytes().into(),
+            };
+        }
+
+        let encoded = |label: &str, substitute: &'static str| {
+            win::encode_code_page(CODE_PAGE_KOREAN, label)
+                .map_or(substitute.as_bytes().into(), Cow::Owned)
+        };
+        Self {
+            ours: encoded(our_label, "ours"),
+            theirs: encoded(their_label, "theirs"),
+        }
+    }
 }
 
 struct Versions<'a> {
@@ -249,28 +280,26 @@ fn append(content: &mut Vec<u8>, lines: &[&[u8]]) {
     }
 }
 
-fn append_conflict(
-    content: &mut Vec<u8>,
-    versions: &Versions,
-    segment: &Segment,
-    our_label: &str,
-    their_label: &str,
-) {
+fn append_conflict(content: &mut Vec<u8>, versions: &Versions, segment: &Segment, labels: &Labels) {
     let newline = marker_newline(versions, segment);
 
-    append_marker(content, "<<<<<<<", our_label, newline);
+    append_marker(content, OURS_FOLLOW, &labels.ours, newline);
     append_side(content, &versions.ours[segment.ours.clone()], newline);
-    append_marker(content, "=======", "", newline);
+    append_marker(content, THEIRS_FOLLOW, b"", newline);
     append_side(content, &versions.theirs[segment.theirs.clone()], newline);
-    append_marker(content, ">>>>>>>", their_label, newline);
+    append_marker(content, CONFLICT_ENDS, &labels.theirs, newline);
 }
 
-fn append_marker(content: &mut Vec<u8>, marker: &str, label: &str, newline: &[u8]) {
-    content.extend_from_slice(marker.as_bytes());
+const OURS_FOLLOW: &[u8] = b"<<<<<<<";
+const THEIRS_FOLLOW: &[u8] = b"=======";
+const CONFLICT_ENDS: &[u8] = b">>>>>>>";
+
+fn append_marker(content: &mut Vec<u8>, marker: &[u8], label: &[u8], newline: &[u8]) {
+    content.extend_from_slice(marker);
 
     if !label.is_empty() {
         content.push(b' ');
-        content.extend_from_slice(label.as_bytes());
+        content.extend_from_slice(label);
     }
 
     content.extend_from_slice(newline);
@@ -309,6 +338,7 @@ fn marker_newline(versions: &Versions, segment: &Segment) -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::decode::decode;
 
     fn merge(base: &str, ours: &str, theirs: &str) -> (String, usize) {
         let merged = merge_lines(
@@ -426,6 +456,48 @@ mod tests {
         assert_eq!(
             merge("b", "X", "Y").0,
             "<<<<<<< main\nX\n=======\nY\n>>>>>>> topic\n"
+        );
+    }
+
+    const HANGUL: &[u8] = b"\xC7\xD1\xB1\xDB\n";
+
+    fn merge_cp949(our_label: &str, their_label: &str) -> Vec<u8> {
+        let side = |line: &[u8]| [HANGUL, line].concat();
+        let (base, ours, theirs) = (side(b"a\n"), side(b"b\n"), side(b"c\n"));
+        let merged = merge_lines(&base, &ours, &theirs, our_label, their_label);
+        assert_eq!(merged.conflicts, 1);
+        merged.content
+    }
+
+    #[test]
+    fn hangul_labels_keep_a_cp949_file_readable() {
+        for label in ["새기능", "로그인", "기능추가"] {
+            let content = merge_cp949("main", label);
+            assert_eq!(detect(&content), Encoding::Cp949, "{label}");
+            assert_eq!(
+                decode(&content, Encoding::Cp949),
+                format!("한글\n<<<<<<< main\nb\n=======\nc\n>>>>>>> {label}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn labels_that_cp949_cannot_hold_become_plain_words() {
+        let content = merge_cp949("日本語😀", "기능-é");
+        assert_eq!(
+            decode(&content, Encoding::Cp949),
+            "한글\n<<<<<<< ours\nb\n=======\nc\n>>>>>>> theirs\n"
+        );
+    }
+
+    #[test]
+    fn labels_follow_the_side_that_has_hangul() {
+        let merged = merge_lines(b"", b"plain\n", HANGUL, "로그인", "기능추가");
+        assert_eq!(detect(&merged.content), Encoding::Cp949);
+        let merged = merge_lines(b"", b"plain\n", "한글\n".as_bytes(), "로그인", "기능추가");
+        assert_eq!(
+            merged.content,
+            "<<<<<<< 로그인\nplain\n=======\n한글\n>>>>>>> 기능추가\n".as_bytes()
         );
     }
 

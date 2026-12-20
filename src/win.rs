@@ -187,6 +187,16 @@ unsafe extern "system" {
         output: *mut u16,
         output_capacity: i32,
     ) -> i32;
+    fn WideCharToMultiByte(
+        code_page: u32,
+        flags: u32,
+        input: *const u16,
+        input_length: i32,
+        output: *mut u8,
+        output_capacity: i32,
+        substitute: *const u8,
+        was_substituted: *mut i32,
+    ) -> i32;
     fn SetErrorMode(mode: u32) -> u32;
     fn LoadLibraryExW(name: *const u16, reserved: *mut c_void, flags: u32) -> Handle;
     fn GetProcAddress(library: Handle, name: *const u8) -> *const c_void;
@@ -986,6 +996,36 @@ fn convert_to_wide(code_page: u32, flags: u32, data: &[u8], output: &mut [u16]) 
     };
 
     usize::try_from(written).ok().filter(|&length| length > 0)
+}
+
+pub fn encode_code_page(code_page: u32, text: &str) -> Option<Vec<u8>> {
+    const NO_SIMILAR_LETTERS: u32 = 0x400;
+    const LONGEST_LETTER: usize = 2;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut bytes = vec![0; units.len() * LONGEST_LETTER];
+    let mut was_substituted = 0;
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            NO_SIMILAR_LETTERS,
+            units.as_ptr(),
+            i32::try_from(units.len()).ok()?,
+            bytes.as_mut_ptr(),
+            i32::try_from(bytes.len()).ok()?,
+            ptr::null(),
+            &mut was_substituted,
+        )
+    };
+    if written <= 0 || was_substituted != 0 {
+        return None;
+    }
+
+    bytes.truncate(written as usize);
+    Some(bytes)
 }
 
 pub fn without_error_windows<T>(action: impl FnOnce() -> T) -> T {
