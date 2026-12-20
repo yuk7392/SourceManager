@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 
 use sourcemanager::{Result, update};
 
-use super::{ALL, find, unknown};
+use super::{ALL, VERSION_NAME, find, unknown};
 use crate::arguments::Arguments;
 use crate::command::{Command, Ending, Group, Takes};
 use crate::screen::{Screen, Style};
@@ -64,6 +64,7 @@ pub fn introduce(screen: &mut Screen) {
     screen.hints(&[
         ("처음이라면 프로젝트 폴더에서", "sm init"),
         ("명령 하나의 쓰는 법", "sm help commit"),
+        ("버전 보기", &format!("sm {VERSION_NAME}")),
     ]);
 }
 

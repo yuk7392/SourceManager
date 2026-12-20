@@ -623,3 +623,38 @@ fn the_status_warns_while_another_command_runs() {
     assert!(!project.ok(&["status"]).contains(warning));
     has(&project.ok(&["status", "--json"]), &[&field(false)]);
 }
+
+#[test]
+fn the_list_of_commands_is_in_the_order_of_use() {
+    let project = Project::empty("cli-help-order");
+    let said = project.ok(&["help"]);
+    let history = said.split("기록을 보고 되돌리기").nth(1).unwrap();
+    let history = history.split("브랜치\n").next().unwrap();
+    for name in ["log", "show", "restore", "undo", "redo"] {
+        has(history, &[&format!("\n  {name} ")]);
+    }
+
+    has(&said, &["sm --version"]);
+    for name in ["log", "diff", "show"] {
+        let said = project.ok(&["help", name]);
+        has(said.split("옵션").next().unwrap(), &["[--json]"]);
+    }
+}
+
+#[test]
+fn forced_undo_tells_how_to_get_the_content_back() {
+    let project = Project::with_commit("cli-forced");
+    project.write("a.txt", "2\n");
+    project.ok(&["restore", "a.txt"]);
+    project.write("a.txt", "3\n");
+    project.stopped(&["undo"]);
+    let said = project.ok(&["undo", "--force"]);
+    has(
+        &said,
+        &["다른 명령으로 무언가를 바꾸기 전까지 sm redo로 되찾을 수 있습니다"],
+    );
+    has(
+        &project.ok(&["help", "undo"]),
+        &["다른 명령으로 무언가를 바꾸기 전까지"],
+    );
+}

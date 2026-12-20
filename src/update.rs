@@ -440,9 +440,7 @@ impl Release {
         let version = tag
             .strip_prefix('v')
             .and_then(Version::parse)
-            .ok_or_else(|| {
-                unchanged(format!("최신 버전 정보를 읽지 못했습니다 (이름표: {tag})"))
-            })?;
+            .ok_or_else(|| unchanged(format!("최신 버전의 번호를 읽지 못했습니다: {tag}")))?;
 
         Ok(Self {
             version,
@@ -467,7 +465,7 @@ impl Release {
             .and_then(parse_digest)
             .ok_or_else(|| {
                 unchanged(format!(
-                    "새 버전 {version}의 SHA-256 지문을 GitHub가 알려 주지 않아 받지 않았습니다"
+                    "새 버전 {version}의 파일이 온전한지 확인할 값을 GitHub가 알려 주지 않아 받지 않았습니다"
                 ))
             })?;
         let (Some(url), Some(size)) = (
@@ -608,7 +606,7 @@ fn verify(asset: &Asset, path: &Path) -> Result<File> {
 
     if size != asset.size || hash.finalize() != asset.digest {
         return Err(unchanged(
-            "받은 파일이 GitHub가 알려 준 지문과 달라 쓰지 않았습니다",
+            "받은 파일이 GitHub에 올라온 파일과 달라 쓰지 않았습니다",
         ));
     }
 
@@ -700,7 +698,9 @@ impl Response {
         const PARTS_IN_FLIGHT: usize = 8;
         let address = Address::parse(url)
             .filter(|address| address.secure || plain_http)
-            .ok_or_else(|| unchanged("받을 주소가 올바른 HTTPS 주소가 아닙니다"))?;
+            .ok_or_else(|| {
+                unchanged("GitHub가 알려 준 주소가 안전한 주소(https)가 아니라 받지 않았습니다")
+            })?;
 
         let (sender, arrivals) = mpsc::sync_channel(PARTS_IN_FLIGHT);
         let silence = limits.silence;
@@ -1408,7 +1408,7 @@ mod tests {
         let mut setup = setup(&server);
         setup.plain_http = false;
         let error = fetch_latest(&setup).err().unwrap();
-        assert!(error.message.contains("HTTPS"), "{}", error.message);
+        assert!(error.message.contains("https"), "{}", error.message);
         assert_reads_well(&error);
         assert!(server.requests.lock().unwrap().is_empty());
     }
@@ -1598,7 +1598,7 @@ mod tests {
         let mut changed = program.clone();
         changed[1000] ^= 1;
         let server = Server::with_file(describe("0.2.0", &program), Reply::Body(200, changed));
-        assert_refused(&setup(&server), "지문과 달라");
+        assert_refused(&setup(&server), "올라온 파일과 달라");
 
         let longer = [program.as_slice(), b"0"].concat();
         let server = Server::with_file(describe("0.2.0", &program), Reply::Body(200, longer));
@@ -1670,11 +1670,11 @@ mod tests {
             (Reply::Body(429, Vec::new()), REFUSED),
             (
                 Reply::Body(200, br#"{"tag_name":"v0.2.0-beta","assets":[]}"#.to_vec()),
-                "최신 버전 정보를 읽지 못했습니다 (이름표: v0.2.0-beta). 쓰던",
+                "최신 버전의 번호를 읽지 못했습니다: v0.2.0-beta. 쓰던",
             ),
             (
                 Reply::Body(200, br#"{"tag_name":"0.2.0","assets":[]}"#.to_vec()),
-                "최신 버전 정보를 읽지 못했습니다 (이름표: 0.2.0). 쓰던",
+                "최신 버전의 번호를 읽지 못했습니다: 0.2.0. 쓰던",
             ),
             (Reply::Body(503, Vec::new()), "받아들이지 않았습니다"),
             (Reply::Silent, "제때 응답하지 않았습니다"),
@@ -1708,9 +1708,9 @@ mod tests {
         let mut other_name = describe("0.2.0", &program);
         other_name.name = "other.exe";
         for (description, expected) in [
-            (without_digest, "지문을"),
-            (short_digest, "지문을"),
-            (other_digest, "지문을"),
+            (without_digest, "확인할 값을"),
+            (short_digest, "확인할 값을"),
+            (other_digest, "확인할 값을"),
             (
                 too_large,
                 "새 버전 0.2.0의 파일이 너무 커서 받지 않았습니다 (17MB, 한도 16MB). 쓰던",

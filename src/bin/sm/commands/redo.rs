@@ -8,7 +8,7 @@ use crate::words;
 
 pub const COMMAND: Command = Command {
     name: "redo",
-    group: Group::Daily,
+    group: Group::History,
     summary: "취소한 명령 되살리기",
     usage: &["sm redo [--force]"],
     takes: Takes::Words(0),
@@ -29,6 +29,10 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
         screen.line(format!("바뀐 파일 {}개", outcome.files));
     } else {
         screen.line("내용이 바뀐 파일은 없습니다.");
+    }
+
+    if arguments.has(FORCE.name) && outcome.files > 0 {
+        screen.line("밀려난 내용은 sm undo로 되찾을 수 있습니다.");
     }
 
     screen.hints(&[("다시 취소하려면", "sm undo")]);

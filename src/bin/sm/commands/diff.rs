@@ -11,7 +11,7 @@ pub const COMMAND: Command = Command {
     name: "diff",
     group: Group::Daily,
     summary: "바뀐 내용을 줄 단위로 보기",
-    usage: &["sm diff [<기록> [<기록>]] [-- 파일…]"],
+    usage: &["sm diff [<기록> [<기록>]] [--json] [-- 파일…]"],
     takes: Takes::RecordsThenFiles(2),
     options: &[JSON],
     notes: "아무것도 적지 않으면 마지막 commit과 지금 폴더를 비교합니다.\n\

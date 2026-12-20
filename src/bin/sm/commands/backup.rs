@@ -17,7 +17,7 @@ pub const COMMAND: Command = Command {
     options: &[],
     notes: "<폴더> 안에 프로젝트와 같은 이름의 폴더를 만들어 기록을 모두 복사하고, 사본 전체를 검사합니다.\n\
             같은 폴더에 다시 실행하면 새로 늘어난 기록만 복사합니다.\n\
-            아직 commit하지 않은 변경은 복사되지 않습니다.\n\
+            저장하지 않은 변경은 복사되지 않습니다.\n\
             \n\
             \x20 sm backup E:\\backup",
     run,
@@ -63,11 +63,11 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     if outcome.unsaved_changes > 0 {
         screen.blank();
         let text = format!(
-            "아직 commit하지 않은 변경 {}개는 사본에 없습니다.",
+            "저장하지 않은 변경 {}개는 사본에 없습니다.",
             outcome.unsaved_changes
         );
         screen.line(screen.paint(Style::Notice, &text));
-        screen.line("함께 백업하려면 commit한 뒤 다시 백업하세요.");
+        screen.line("함께 백업하려면 sm commit으로 저장한 뒤 다시 백업하세요.");
     }
 
     let clone = format!("sm clone {} <새 폴더>", quote_for_shell(place));

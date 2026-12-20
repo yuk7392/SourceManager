@@ -17,7 +17,7 @@ pub const FORCE: Opt = Opt {
 
 pub const COMMAND: Command = Command {
     name: "undo",
-    group: Group::Daily,
+    group: Group::History,
     summary: "마지막 명령 취소",
     usage: &["sm undo [--force]", "sm undo --list [--json]"],
     takes: Takes::Words(0),
@@ -33,7 +33,7 @@ pub const COMMAND: Command = Command {
     notes: "저장, 되돌리기, 브랜치, 병합, 제외 규칙처럼 무언가를 바꾼 마지막 명령을 취소합니다.\n\
             이어서 실행하면 한 단계씩 더 앞으로 갑니다. 취소를 취소하려면 sm redo를 실행합니다.\n\
             그 명령이 바꾼 파일을 그 뒤에 또 고쳤으면 멈추고 알려 줍니다. --force를 붙이면 진행하고,\n\
-            이때 밀려난 내용은 sm redo로 돌아옵니다.",
+            이때 밀려난 내용은 다른 명령으로 무언가를 바꾸기 전까지 sm redo로 되찾을 수 있습니다.",
     run,
 };
 
@@ -67,6 +67,12 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
         screen.line("파일은 그대로이고, 저장했던 내용은 다시 저장하지 않은 변경이 됩니다.");
     } else {
         screen.line("내용이 바뀐 파일은 없습니다.");
+    }
+
+    if arguments.has(FORCE.name) && outcome.files > 0 {
+        screen.line(
+            "밀려난 내용은 다른 명령으로 무언가를 바꾸기 전까지 sm redo로 되찾을 수 있습니다.",
+        );
     }
 
     screen.hints(&[

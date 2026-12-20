@@ -14,7 +14,7 @@ pub const COMMAND: Command = Command {
     name: "log",
     group: Group::History,
     summary: "commit 목록 보기",
-    usage: &["sm log [-n 개수] [<기록>] [-- 파일…]"],
+    usage: &["sm log [-n 개수] [<기록>] [--json] [-- 파일…]"],
     takes: Takes::RecordsThenFiles(1),
     options: &[
         Opt {

@@ -27,7 +27,7 @@ pub fn check_branch_name(state: &State, name: &str) -> Result<()> {
         .chars()
         .any(|letter| letter.is_whitespace() || letter.is_control())
     {
-        return refuse("공백이나 제어 문자가 있습니다");
+        return refuse("빈칸이나 제어 문자가 있습니다");
     }
 
     if is_same(name, "HEAD") {
