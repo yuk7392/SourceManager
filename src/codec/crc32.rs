@@ -1,7 +1,9 @@
-const TABLE: [u32; 256] = build_table();
+const STEP: usize = 8;
 
-const fn build_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+static TABLES: [[u32; 256]; STEP] = build_tables();
+
+const fn build_tables() -> [[u32; 256]; STEP] {
+    let mut tables = [[0u32; 256]; STEP];
     let mut index = 0;
     while index < 256 {
         let mut value = index as u32;
@@ -15,16 +17,40 @@ const fn build_table() -> [u32; 256] {
             bit += 1;
         }
 
-        table[index] = value;
+        tables[0][index] = value;
         index += 1;
     }
 
-    table
+    let mut distance = 1;
+    while distance < STEP {
+        let mut index = 0;
+        while index < 256 {
+            let nearer = tables[distance - 1][index];
+            tables[distance][index] = tables[0][(nearer & 0xFF) as usize] ^ (nearer >> 8);
+            index += 1;
+        }
+
+        distance += 1;
+    }
+
+    tables
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
-    let remainder = data.iter().fold(u32::MAX, |crc, &byte| {
-        TABLE[(crc as u8 ^ byte) as usize] ^ (crc >> 8)
-    });
-    !remainder
+    let (steps, rest) = data.as_chunks::<STEP>();
+    let mut crc = u32::MAX;
+    for step in steps {
+        let mixed = u64::from_le_bytes(*step) ^ crc as u64;
+        crc = mixed
+            .to_le_bytes()
+            .iter()
+            .zip(TABLES.iter().rev())
+            .fold(0, |sum, (&byte, table)| sum ^ table[byte as usize]);
+    }
+
+    for &byte in rest {
+        crc = TABLES[0][(crc as u8 ^ byte) as usize] ^ (crc >> 8);
+    }
+
+    !crc
 }

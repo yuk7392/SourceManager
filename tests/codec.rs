@@ -145,6 +145,40 @@ fn crc32_matches_published_vectors() {
     );
 }
 
+#[test]
+fn crc32_matches_the_bitwise_definition_at_every_length_and_start() {
+    let bytes = reference_text();
+    for start in 0..8 {
+        for end in start..start + 70 {
+            let slice = &bytes[start..end];
+            let expected = !slice.iter().fold(u32::MAX, |crc, &byte| {
+                (0..8).fold(crc ^ byte as u32, |value, _| {
+                    (value >> 1) ^ (0xEDB8_8320 * (value & 1))
+                })
+            });
+            assert_eq!(crc32(slice), expected, "{start}..{end}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "measures time"]
+fn crc32_speed() {
+    let bytes = vec![0x5A; 1 << 20];
+    for length in [52, 4096, 1 << 20] {
+        let rounds = (1 << 30) / length;
+        let started = std::time::Instant::now();
+        let mut sum = 0u32;
+        for _ in 0..rounds {
+            sum ^= crc32(std::hint::black_box(&bytes[..length]));
+        }
+
+        std::hint::black_box(sum);
+        let speed = (rounds * length) as f64 / started.elapsed().as_secs_f64() / 1e9;
+        println!("{length} bytes: {speed:.2}GB/s");
+    }
+}
+
 fn reference_text() -> Vec<u8> {
     let mut once = b"Version control keeps every change. ".repeat(6);
     once.extend(0..64u8);
