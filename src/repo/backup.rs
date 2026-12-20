@@ -38,17 +38,21 @@ impl Repo {
     pub fn backup(&self, folder: &Path, progress: CopyProgress) -> Result<BackupOutcome> {
         let folder = std::path::absolute(folder).map_err(|error| Error::at_path(folder, &error))?;
         let place = folder.join(self.project_name());
-        let existing = folder.ancestors().find(|dir| dir.is_dir()).ok_or_else(|| {
-            Error::stopped(format!("폴더가 없습니다: {}", win::show_path(&folder)))
-        })?;
-        if real_path(existing)?.starts_with(&self.root) {
+        if is_inside(&folder, &self.root)? {
             return Err(Error::stopped(format!(
                 "프로젝트 폴더 안에는 백업할 수 없습니다: {}\n다른 드라이브나 폴더를 고르세요.",
                 win::show_path(&folder)
             )));
         }
 
-        std::fs::create_dir_all(&place).map_err(|error| Error::at_path(&place, &error))?;
+        if is_inside(&place.join(STORE_DIR), &self.root)? || is_inside(&self.root, &place)? {
+            return Err(Error::stopped(format!(
+                "사본을 넣을 폴더가 지금 프로젝트 폴더와 겹쳐서 백업하지 않았습니다: {}\n\
+                 다른 드라이브나 폴더를 고르세요.",
+                win::show_path(&place)
+            )));
+        }
+
         let reading = self.read()?;
         let unsaved = unsaved_changes(&self.survey_unsaved(&reading)?.listing);
         let mut mirror = reading.store.mirror_to(&place.join(STORE_DIR))?;
@@ -106,6 +110,13 @@ impl Repo {
         };
         let reading = Reading::of(Store::open(&store_root)?)?;
         let target = std::path::absolute(target).map_err(|error| Error::at_path(target, &error))?;
+        if is_inside(&target, &store_root)? {
+            return Err(Error::stopped(format!(
+                "사본의 기록 폴더 안에는 되살릴 수 없습니다: {}\n다른 폴더를 고르세요.",
+                win::show_path(&target)
+            )));
+        }
+
         let was_present = target.exists();
         if was_present {
             let mut items =
@@ -126,6 +137,33 @@ impl Repo {
 
         cloned
     }
+}
+
+fn existing_path(path: &Path) -> Result<Option<PathBuf>> {
+    match win::resolve_root(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        found => found
+            .map(Some)
+            .map_err(|error| Error::at_path(path, &error)),
+    }
+}
+
+fn is_inside(path: &Path, dir: &Path) -> Result<bool> {
+    let identity_of = |path: &Path| {
+        let info = win::open_for_info(path).and_then(|file| win::file_info(&file));
+        info.ok().map(|info| (info.volume_serial, info.file_id))
+    };
+    let Some(dir) = existing_path(dir)? else {
+        return Ok(false);
+    };
+    let existing = path
+        .ancestors()
+        .find(|path| path.is_dir())
+        .ok_or_else(|| Error::stopped(format!("폴더가 없습니다: {}", win::show_path(path))))?;
+    let wanted = identity_of(&dir);
+    Ok(real_path(existing)?
+        .ancestors()
+        .any(|path| path == dir || wanted.is_some() && identity_of(path) == wanted))
 }
 
 fn remember(repo: &Repo, tree: Id, placed: Vec<(WPath, Option<WorkFile>)>) -> Result<()> {
