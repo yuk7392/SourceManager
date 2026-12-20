@@ -37,7 +37,8 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
         .first()
         .filter(|folder| !folder.as_os_str().is_empty())
         .ok_or_else(|| misused("백업할 곳을 적으세요. 예: sm backup E:\\backup"))?;
-    let outcome = open_repo()?.backup(folder, &mut |step, done, total| {
+    let repo = open_repo()?;
+    let outcome = repo.backup(folder, &mut |step, done, total| {
         show_step(screen, step, done, total);
     })?;
     let place = show_path(&outcome.place);
@@ -70,6 +71,7 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
         screen.line("함께 백업하려면 sm commit으로 저장한 뒤 다시 백업하세요.");
     }
 
+    words::say_unreadable(screen, &repo, &outcome.unreadable);
     let clone = format!("sm clone {} <새 폴더>", quote_for_shell(place));
     screen.hints(&[("이 사본에서 되살리려면", &clone)]);
     Ok(Ending::Finished)

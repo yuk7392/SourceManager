@@ -73,18 +73,7 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) {
         show_changes(screen, repo, status);
     }
 
-    if !status.unreadable.is_empty() {
-        screen.blank();
-        screen.line(format!(
-            "읽을 수 없는 파일 {}개 (바뀌었는지 알 수 없습니다)",
-            status.unreadable.len()
-        ));
-        for unreadable in &status.unreadable {
-            let path = repo.show_path(&unreadable.path);
-            screen.line(format!("  {path}: {}", unreadable.reason));
-        }
-    }
-
+    words::say_unreadable(screen, repo, &status.unreadable);
     words::say_links(screen, repo, &status.links);
     say_shelved(screen, &status.branches_with_shelf);
     let is_anything_listed = !status.changes.is_empty()

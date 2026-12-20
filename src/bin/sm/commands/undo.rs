@@ -1,5 +1,5 @@
 use sourcemanager::Result;
-use sourcemanager::repo::{Interrupted, UndoEntry};
+use sourcemanager::repo::UndoEntry;
 use sourcemanager::text::json::Json;
 
 use super::status::say_interrupted;
@@ -94,26 +94,13 @@ fn list(wants_json: bool, screen: &mut Screen) -> Result<Ending> {
         return Ok(Ending::Finished);
     }
 
-    match repo.interrupted()? {
-        Some(Interrupted::Command {
-            command,
-            message,
-            time,
-        }) => {
-            let notice = "도중에 끊긴 명령이 있습니다. sm undo는 이 명령부터 되돌립니다.";
-            screen.line(screen.paint(Style::Bad, notice));
-            screen.line(format!(
-                "  {}  {}",
-                words::when(screen, &time),
-                words::command_text(&command, &message)
-            ));
-            screen.blank();
-        }
-        Some(unknown) => {
-            say_interrupted(screen, &unknown);
-            return Ok(Ending::Finished);
-        }
-        None => {}
+    if undo.first().is_some_and(|entry| entry.is_interrupted) {
+        let notice = "도중에 끊긴 명령이 있습니다. sm undo는 이 명령부터 되돌립니다.";
+        screen.line(screen.paint(Style::Bad, notice));
+        screen.blank();
+    } else if let Some(interrupted) = repo.interrupted()? {
+        say_interrupted(screen, &interrupted);
+        return Ok(Ending::Finished);
     }
 
     if undo.is_empty() {
@@ -142,16 +129,17 @@ fn show(screen: &mut Screen, entries: &[UndoEntry]) {
     let number_width = entries.len().to_string().len();
     for (index, entry) in entries.iter().enumerate() {
         let command = words::command_text(&entry.command, &entry.message);
-        let redone = if entry.is_redo {
-            "  되살린 명령"
+        let note = if entry.is_interrupted {
+            screen.paint(Style::Bad, "  도중에 끊긴 명령")
+        } else if entry.is_redo {
+            screen.paint(Style::Faint, "  되살린 명령")
         } else {
-            ""
+            String::new()
         };
         screen.line(format!(
-            "  {:>number_width$}  {}  {command}{}",
+            "  {:>number_width$}  {}  {command}{note}",
             index + 1,
-            words::when(screen, &entry.time),
-            screen.paint(Style::Faint, redone)
+            words::when(screen, &entry.time)
         ));
     }
 }
@@ -164,5 +152,6 @@ fn describe(entry: &UndoEntry) -> Json {
         ("time", fields::time(&entry.time)),
         ("files", fields::count(entry.files)),
         ("is_redo", Json::Bool(entry.is_redo)),
+        ("is_interrupted", Json::Bool(entry.is_interrupted)),
     ])
 }

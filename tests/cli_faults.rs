@@ -193,7 +193,14 @@ fn an_interrupted_command_is_told_at_both_ends() {
     let said = project.ok(&["undo", "--list"]);
     let lines: Vec<&str> = said.lines().collect();
     has(lines[0], &["도중에 끊긴 명령", "sm undo"]);
-    has(lines[1], &["sm switch (main → other)"]);
+    has(
+        lines[3],
+        &["  1  ", "sm switch (main → other)", "도중에 끊긴 명령"],
+    );
+    has(lines[4], &["  2  ", "sm branch (other"]);
+    assert_eq!(said.matches("sm switch").count(), 1, "{said}");
+    let said = project.ok(&["undo", "--list", "--json"]);
+    assert_eq!(said.matches("\"is_interrupted\":true").count(), 1, "{said}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use sourcemanager::repo::{Change, ChangeKind, LogEntry, Repo};
 use sourcemanager::store::Timestamp;
+use sourcemanager::work::Unreadable;
 use sourcemanager::wpath::WPath;
 
 use crate::screen::{Screen, Style};
@@ -124,6 +125,22 @@ pub fn say_links(screen: &mut Screen, repo: &Repo, links: &[WPath]) {
         links.len()
     ));
     list_paths(screen, repo, links.iter(), FEW);
+}
+
+pub fn say_unreadable(screen: &mut Screen, repo: &Repo, unreadable: &[Unreadable]) {
+    if unreadable.is_empty() {
+        return;
+    }
+
+    screen.blank();
+    screen.line(format!(
+        "읽을 수 없는 파일 {}개 (바뀌었는지 알 수 없습니다)",
+        unreadable.len()
+    ));
+    for closed in unreadable {
+        let path = repo.show_path(&closed.path);
+        screen.line(format!("  {path}: {}", closed.reason));
+    }
 }
 
 pub const ONLY_TRACES: &str = "손상되었던 흔적이 있지만 잃은 내용은 없습니다.";

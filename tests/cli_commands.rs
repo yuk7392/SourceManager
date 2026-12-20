@@ -756,6 +756,24 @@ fn an_encoding_change_is_told_only_when_there_is_one() {
 }
 
 #[test]
+fn a_backup_tells_which_files_it_could_not_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let project = Project::with_commit("cli-locked-backup");
+    let copies = Project::empty("cli-locked-backup-copies");
+    let copies = copies.root.to_str().unwrap();
+    project.write("a.txt", "one\ntwo\nTHREE\n");
+    let mut options = fs::OpenOptions::new();
+    let held = options.read(true).share_mode(0).open(project.path("a.txt"));
+    let said = project.ok(&["backup", copies]);
+    has(&said, &["읽을 수 없는 파일 1개", "  a.txt: "]);
+    drop(held);
+    let said = project.ok(&["backup", copies]);
+    has(&said, &["저장하지 않은 변경 1개는 사본에 없습니다."]);
+    assert!(!said.contains("읽을 수 없는"), "{said}");
+}
+
+#[test]
 fn a_locked_file_is_named_once() {
     use std::os::windows::fs::OpenOptionsExt;
 
