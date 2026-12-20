@@ -192,6 +192,33 @@ fn large_files_are_saved_only_on_request() {
 }
 
 #[test]
+fn a_large_file_that_cannot_be_read_counts_as_new() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let project = Project::with_commit("cli-large-locked");
+    let mut options = fs::OpenOptions::new();
+    options
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .share_mode(0);
+    let held = options.open(project.path("model.bin")).unwrap();
+    held.set_len(100 * 1024 * 1024).unwrap();
+    for typed in [
+        &["commit", "-m", "x"][..],
+        &["commit", "-m", "x", "model.bin"],
+    ] {
+        has(
+            &project.stopped(typed),
+            &["100MB 이상인 새 파일", "model.bin", "--include-large"],
+        );
+    }
+
+    drop(held);
+    assert_eq!(project.status(), ["+model.bin"]);
+}
+
+#[test]
 fn diff_and_show_tell_lines_sizes_and_encodings() {
     let project = Project::with_commit("cli-diff");
     has(&project.ok(&["diff"]), &["저장하지 않은 변경이 없습니다."]);

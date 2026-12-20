@@ -6,7 +6,7 @@ use super::selection::Selection;
 use super::transaction::{Plan, Transaction};
 use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
-use crate::work::{Entry, Listing, read_stable, write_tree};
+use crate::work::{Entry, Listing, Opened, read_stable, write_tree};
 use crate::wpath::{WPath, quote_for_shell};
 use crate::{Error, ErrorKind, Result};
 
@@ -222,7 +222,7 @@ fn is_recorded(transaction: &Transaction, entry: &Entry) -> Result<bool> {
         return Ok(false);
     }
 
-    seen.map(|_| true)
+    Ok(matches!(seen?, Ok(Opened::File(_))))
 }
 
 fn with_commas(number: u64) -> String {
