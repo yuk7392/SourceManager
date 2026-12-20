@@ -55,8 +55,14 @@ struct Progress {
     width: usize,
 }
 
+struct List {
+    is_empty: bool,
+    is_sent: bool,
+}
+
 pub struct Screen {
     waiting: String,
+    list: Option<List>,
     written: Option<Instant>,
     is_console: bool,
     has_color: bool,
@@ -70,6 +76,7 @@ impl Screen {
         let is_console = win::is_console(Stream::Output);
         Self {
             waiting: String::new(),
+            list: None,
             written: None,
             is_console,
             has_color: is_console && wants_color() && win::enable_color(Stream::Output),
@@ -100,6 +107,56 @@ impl Screen {
 
     pub fn json(&mut self, value: &Json) {
         self.line(value.write());
+    }
+
+    pub fn start_list(&mut self, mut fields: Vec<(&'static str, Json)>, name: &'static str) {
+        const END: &str = "]}";
+        self.clear_progress();
+        self.flush();
+        fields.push((name, Json::Array(Vec::new())));
+        let whole = Json::Object(fields).write();
+        self.waiting
+            .push_str(whole.strip_suffix(END).unwrap_or(&whole));
+        self.list = Some(List {
+            is_empty: true,
+            is_sent: false,
+        });
+    }
+
+    pub fn add_to_list(&mut self, item: &Json) {
+        let is_full = self.waiting.len() >= FULL;
+        if is_full {
+            self.flush();
+        }
+
+        if let Some(list) = &mut self.list {
+            list.is_sent |= is_full;
+            if !std::mem::take(&mut list.is_empty) {
+                self.waiting.push(',');
+            }
+
+            self.waiting.push_str(&item.write());
+        }
+    }
+
+    pub fn end_list(&mut self) {
+        self.list = None;
+        self.line("]}");
+    }
+
+    pub fn json_error(&mut self, error: Json) {
+        match self.list.take() {
+            Some(list) if list.is_sent => {
+                self.line(format!("],\"error\":{}}}", error.write()));
+            }
+            started => {
+                if started.is_some() {
+                    self.waiting.clear();
+                }
+
+                self.json(&Json::Object(vec![("error", error)]));
+            }
+        }
     }
 
     pub fn hints(&mut self, rows: &[(&str, &str)]) {

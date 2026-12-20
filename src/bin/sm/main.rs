@@ -12,10 +12,9 @@ mod words;
 
 use std::ffi::OsString;
 
-use sourcemanager::text::json::Json;
 use sourcemanager::{Error, ErrorKind, Result, update};
 
-use arguments::{Arguments, HELP_NAMES, JSON, SEPARATOR};
+use arguments::{Arguments, HELP_NAMES, JSON};
 use command::{Command, Ending};
 use screen::Screen;
 
@@ -52,7 +51,7 @@ fn run(typed: &[OsString]) -> i32 {
 }
 
 fn carry_out(command: &Command, typed: &[OsString], screen: &mut Screen) -> Result<Ending> {
-    if Arguments::ask_for_help(command, typed) {
+    if Arguments::mention(command.options, typed, &HELP_NAMES) {
         commands::help::explain(command, screen);
         return Ok(Ending::Finished);
     }
@@ -80,12 +79,9 @@ fn without_command(typed: &[OsString], screen: &mut Screen) -> Result<Ending> {
 }
 
 fn report(error: &Error, command: Option<&Command>, typed: &[OsString], screen: &mut Screen) {
-    let wants_json = typed
-        .iter()
-        .take_while(|one| *one != SEPARATOR)
-        .any(|one| one == JSON.name);
-    if wants_json {
-        screen.json(&Json::Object(vec![("error", fields::error(error))]));
+    let options = command.map_or(&[][..], |command| command.options);
+    if Arguments::mention(options, typed, &[JSON.name]) {
+        screen.json_error(fields::error(error));
         return;
     }
 

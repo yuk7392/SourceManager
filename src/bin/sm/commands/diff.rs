@@ -1,6 +1,5 @@
 use sourcemanager::Result;
 use sourcemanager::repo::DiffOptions;
-use sourcemanager::text::json::Json;
 
 use crate::arguments::{Arguments, JSON};
 use crate::command::{Command, Ending, Group, Takes, open_repo};
@@ -30,13 +29,13 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     };
     let names = arguments.words()?;
     if arguments.has(JSON.name) {
-        let mut files = Vec::new();
+        screen.start_list(Vec::new(), "files");
         repo.diff(&options, &mut |file| {
-            files.push(compared::fields(&file));
-            Ok(true)
+            screen.add_to_list(&compared::fields(&file));
+            Ok(!screen.is_closed())
         })
         .map_err(|error| explain_unknown_record(error, COMMAND.name, &names))?;
-        screen.json(&Json::Object(vec![("files", Json::Array(files))]));
+        screen.end_list();
         return Ok(Ending::Finished);
     }
 

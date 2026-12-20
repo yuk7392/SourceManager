@@ -34,18 +34,16 @@ enum Typed {
 }
 
 impl Arguments {
-    pub fn ask_for_help(command: &Command, typed: &[OsString]) -> bool {
-        let takes_value = |name: &OsString| {
-            let mut options = command.options.iter();
-            options.any(|option| option.value.is_some() && name == option.name)
-        };
+    pub fn mention(options: &[Opt], typed: &[OsString], names: &[&str]) -> bool {
         let mut is_value = false;
         for one in typed.iter().take_while(|one| *one != SEPARATOR) {
-            if !is_value && HELP_NAMES.iter().any(|name| one == name) {
+            let option = options.iter().find(|option| one == option.name);
+            let is_option = option.is_some() || !is_value;
+            if is_option && names.iter().any(|name| one == name) {
                 return true;
             }
 
-            is_value = !is_value && takes_value(one);
+            is_value = option.is_some_and(|option| option.value.is_some());
         }
 
         false

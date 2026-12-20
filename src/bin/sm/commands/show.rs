@@ -1,6 +1,5 @@
 use sourcemanager::Result;
 use sourcemanager::store::Id;
-use sourcemanager::text::json::Json;
 
 use crate::arguments::{Arguments, JSON};
 use crate::command::{Command, Ending, Group, Takes, open_repo};
@@ -23,15 +22,12 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
     let repo = open_repo()?;
     let entry = repo.find(arguments.word(0)?.as_deref())?;
     if arguments.has(JSON.name) {
-        let mut files = Vec::new();
+        screen.start_list(vec![("commit", fields::commit(&entry))], "files");
         repo.show(&entry.commit, &mut |file| {
-            files.push(compared::fields(&file));
-            Ok(true)
+            screen.add_to_list(&compared::fields(&file));
+            Ok(!screen.is_closed())
         })?;
-        screen.json(&Json::Object(vec![
-            ("commit", fields::commit(&entry)),
-            ("files", Json::Array(files)),
-        ]));
+        screen.end_list();
         return Ok(Ending::Finished);
     }
 

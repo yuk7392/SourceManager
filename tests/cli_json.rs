@@ -61,3 +61,45 @@ fn errors_are_json_too_and_keep_the_exit_code() {
     let said = project.run(&["log", "--", "--json"]);
     has(&said.out, &["바꾼 commit이 없습니다"]);
 }
+
+#[test]
+fn a_value_that_looks_like_an_option_is_a_value() {
+    let project = Project::with_commit("cli-json-value");
+    let said = project.stopped(&["commit", "-m", "--json"]);
+    has(&said, &["바뀐 것이 없어"]);
+    let said = project.run(&["log", "-n", "--json"]);
+    assert_eq!((said.code, said.err.as_str()), (2, ""), "{said:?}");
+    has(&said.out, &["{\"error\":{\"kind\":\"usage\""]);
+}
+
+#[test]
+fn a_long_answer_is_written_while_it_is_made() {
+    let project = Project::new("cli-json-long");
+    for number in 0..200 {
+        let lines: String = (0..200).map(|line| format!("{number} {line}\n")).collect();
+        project.write(&format!("{number:03}.txt"), lines);
+    }
+
+    project.ok(&["commit", "-m", "many"]);
+    let said = project.ok(&["show", "--json"]);
+    assert_eq!(said.matches("{\"path\":\"").count(), 200);
+    assert!(said.starts_with("{\"commit\":{\"id\":\""), "{said}");
+    assert!(said.ends_with("\"has_crlf\":false}]}]}]}\n"), "{said}");
+    assert_eq!(said.lines().count(), 1);
+
+    let data = project.root.join(".sm").join("data");
+    let file = std::fs::read_dir(&data).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 400].fill(0x55);
+    std::fs::write(&file, bytes).unwrap();
+    let said = project.run(&["show", "--json"]);
+    assert_eq!((said.code, said.err.as_str()), (1, ""));
+    assert_eq!(said.out.lines().count(), 1);
+    has(
+        &said.out,
+        &["],\"error\":{\"kind\":\"damaged\",\"message\":\""],
+    );
+    assert!(said.out.ends_with("\"}}\n"), "{}", said.out);
+}
