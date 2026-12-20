@@ -13,16 +13,16 @@ pub enum Encoding {
 }
 
 pub fn detect(data: &[u8]) -> Encoding {
-    if data.starts_with(UTF8_BOM) {
-        Encoding::Utf8Bom
-    } else if data.starts_with(UTF16_LE_BOM) {
+    if data.starts_with(UTF16_LE_BOM) {
         Encoding::Utf16Le
     } else if data.starts_with(UTF16_BE_BOM) {
         Encoding::Utf16Be
-    } else if std::str::from_utf8(data).is_ok() {
-        Encoding::Utf8
     } else if data.contains(&0) {
         Encoding::Binary
+    } else if data.starts_with(UTF8_BOM) {
+        Encoding::Utf8Bom
+    } else if std::str::from_utf8(data).is_ok() {
+        Encoding::Utf8
     } else if cp949::is_valid(data) {
         Encoding::Cp949
     } else {
@@ -136,12 +136,13 @@ mod tests {
 
     #[test]
     fn detects_in_the_agreed_order() {
-        let cases: [(&[u8], Encoding); 14] = [
+        let cases: [(&[u8], Encoding); 15] = [
             (b"", Encoding::Utf8),
             (b"plain\r\n", Encoding::Utf8),
             ("한글".as_bytes(), Encoding::Utf8),
-            (b"a\0b", Encoding::Utf8),
+            (b"a\0b", Encoding::Binary),
             (b"\xEF\xBB\xBFabc", Encoding::Utf8Bom),
+            (b"\xEF\xBB\xBFa\0", Encoding::Binary),
             (b"\xFF\xFEa\0", Encoding::Utf16Le),
             (b"\xFE\xFF\0a", Encoding::Utf16Be),
             (HANGUL_CP949, Encoding::Cp949),
