@@ -45,6 +45,21 @@ pub enum JournalState {
     Damaged,
 }
 
+pub struct Location {
+    layout: Layout,
+    project: ProjectId,
+}
+
+impl Location {
+    pub fn project(&self) -> &ProjectId {
+        &self.project
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.layout.cache()
+    }
+}
+
 pub struct Store {
     layout: Layout,
     project: ProjectId,
@@ -79,6 +94,13 @@ impl Store {
         let layout = Layout::new(root)?;
         let project = read_format(&layout)?;
         Self::load(layout, project, false)
+    }
+
+    pub fn location(&self) -> Location {
+        Location {
+            layout: self.layout.clone(),
+            project: self.project,
+        }
     }
 
     fn load(layout: Layout, project: ProjectId, owns_lock: bool) -> Result<Self> {

@@ -1,10 +1,15 @@
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use super::background::Background;
 use super::cache::load_cache;
 use super::folder::{Folder, now};
 use super::listing::{Entry, Listing, WorkFile};
-use super::read::{Digest, Opened, Unreadable, describe, is_gone, read_stable};
-use super::scan::{Scan, ScannedFile, TrackedNames, scan};
+use super::read::{Digest, Opened, PATIENCE, Unreadable, describe, is_gone, read_stable_within};
+use super::scan::{Scan, ScannedFile, Scanning, TrackedNames};
 use super::trees::list_files;
-use crate::store::{Id, Store, compute_ref, parallel_map};
+use crate::store::{Id, Location, Store, compute_ref, parallel_map};
 use crate::win;
 use crate::wpath::WPath;
 use crate::{Error, Result};
@@ -22,11 +27,38 @@ enum Look {
     Closed(Unreadable),
 }
 
-impl Survey {
-    pub fn take(folder: &Folder, store: &Store, tree: Id, also_tracked: &[Id]) -> Result<Self> {
-        let cached = load_cache(folder, store.project(), &store.cache_path());
-        let mut has_news = cached.as_ref().is_none_or(|listing| listing.tree != tree);
-        let mut listing = cached.unwrap_or_else(Listing::empty);
+struct Known {
+    listing: Listing,
+    has_news: bool,
+}
+
+pub struct Surveying {
+    folder: Folder,
+    scanning: Scanning,
+    remembering: Background<Option<Known>>,
+}
+
+impl Surveying {
+    pub fn start(folder: &Folder, location: &Location) -> Self {
+        let scanning = Scanning::start(folder);
+        let (seen, project, path) = (folder.clone(), *location.project(), location.cache_path());
+        Self {
+            folder: folder.clone(),
+            scanning,
+            remembering: Background::start(move |is_unwanted| {
+                let listing = load_cache(&seen, &project, &path)?;
+                Some(read_unknown(&seen, listing, is_unwanted))
+            }),
+        }
+    }
+
+    pub fn finish(self, store: &Store, tree: Id, also_tracked: &[Id]) -> Result<Survey> {
+        let folder = &self.folder;
+        let known = self.remembering.finish().flatten();
+        let mut has_news = known
+            .as_ref()
+            .is_none_or(|known| known.has_news || known.listing.tree != tree);
+        let mut listing = known.map_or_else(Listing::empty, |known| known.listing);
         listing.move_to(store, tree)?;
         let mut others = Vec::new();
         for &other in also_tracked.iter().filter(|other| !other.is_none()) {
@@ -38,7 +70,7 @@ impl Survey {
             let others = others.iter().map(|(path, _)| path.fold());
             heads.map(|entry| entry.path.fold()).chain(others).collect()
         });
-        let found = scan(folder, &tracked)?;
+        let found = self.scanning.finish(&tracked)?;
         drop(tracked);
 
         let known_files = listing
@@ -48,7 +80,7 @@ impl Survey {
             .count();
         let (entries, trusted) = join(folder, listing.entries, &found);
         has_news |= trusted != known_files;
-        let mut survey = Self {
+        let mut survey = Survey {
             listing: Listing { tree, entries },
             links: found.links,
             unreadable: found.unreadable,
@@ -56,6 +88,36 @@ impl Survey {
         };
         survey.check_linked(folder)?;
         Ok(survey)
+    }
+}
+
+fn read_unknown(folder: &Folder, mut listing: Listing, is_unwanted: &AtomicBool) -> Known {
+    let mut has_news = false;
+    if folder.tracks_change_time() {
+        let entries = &listing.entries;
+        let unknown: Vec<usize> = (0..entries.len())
+            .filter(|&index| entries[index].head.is_some() && entries[index].file.is_none())
+            .collect();
+        let looks = parallel_map(&unknown, |&index| {
+            let is_wanted = !is_unwanted.load(Ordering::Relaxed);
+            is_wanted.then(|| compare(folder, &entries[index], Duration::ZERO))
+        });
+        for (index, look) in unknown.into_iter().zip(looks) {
+            if let Some(Ok(Look::File(file))) = look
+                && file.content.is_some()
+            {
+                listing.entries[index].file = Some(file);
+                has_news = true;
+            }
+        }
+    }
+
+    Known { listing, has_news }
+}
+
+impl Survey {
+    pub fn take(folder: &Folder, store: &Store, tree: Id, also_tracked: &[Id]) -> Result<Self> {
+        Surveying::start(folder, &store.location()).finish(store, tree, also_tracked)
     }
 
     pub fn has_news(&self) -> bool {
@@ -85,17 +147,7 @@ impl Survey {
         let is_unknown = |entry: &Entry| {
             entry.head.is_some() && entry.file.is_some_and(|file| file.content.is_none())
         };
-        self.look_at(is_unknown, |entry| {
-            let Some(head) = entry.head else {
-                return Ok(Look::Gone);
-            };
-            match look_through_handle(folder, &entry.path)? {
-                Look::File(file) if file.stat.size == head.size => {
-                    read_one(folder, &entry.path, &|reader| compute_ref(reader))
-                }
-                seen => Ok(seen),
-            }
-        })
+        self.look_at(is_unknown, |entry| compare(folder, entry, PATIENCE))
     }
 
     pub fn read_where(
@@ -106,7 +158,7 @@ impl Survey {
     ) -> Result<()> {
         self.look_at(
             |entry| entry.file.is_some() && is_needed(entry),
-            |entry| read_one(folder, &entry.path, digest),
+            |entry| read_one(folder, &entry.path, PATIENCE, digest),
         )
     }
 
@@ -155,8 +207,21 @@ impl Survey {
     }
 }
 
-fn read_one(folder: &Folder, path: &WPath, digest: Digest) -> Result<Look> {
-    Ok(match read_stable(folder, path, digest)? {
+fn compare(folder: &Folder, entry: &Entry, patience: Duration) -> Result<Look> {
+    let Some(head) = entry.head else {
+        return Ok(Look::Gone);
+    };
+    match look_through_handle(folder, &entry.path)? {
+        Look::File(file) if file.stat.size == head.size => {
+            let digest = |reader: &mut dyn Read| compute_ref(reader);
+            read_one(folder, &entry.path, patience, &digest)
+        }
+        seen => Ok(seen),
+    }
+}
+
+fn read_one(folder: &Folder, path: &WPath, patience: Duration, digest: Digest) -> Result<Look> {
+    Ok(match read_stable_within(patience, folder, path, digest)? {
         Ok(Opened::Gone) => Look::Gone,
         Ok(Opened::File(file)) => Look::File(file),
         Err(unreadable) => Look::Closed(unreadable),
@@ -180,8 +245,9 @@ fn look_through_handle(folder: &Folder, path: &WPath) -> Result<Look> {
 }
 
 fn join(folder: &Folder, known: Vec<Entry>, found: &Scan) -> (Vec<Entry>, usize) {
-    let mut joined = Vec::with_capacity(known.len().max(found.files.len()));
-    let mut files = found.files.iter().peekable();
+    let files = found.sorted_files();
+    let mut joined = Vec::with_capacity(known.len().max(files.len()));
+    let mut files = files.into_iter().peekable();
     let mut trusted = 0;
     let unknown = |file: &ScannedFile, content| WorkFile {
         stat: file.stat,

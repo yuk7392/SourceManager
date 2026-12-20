@@ -11,7 +11,7 @@ use crate::wpath::WPath;
 use crate::{Error, Result};
 
 const ATTEMPTS: usize = 10;
-const PATIENCE: Duration = Duration::from_millis(300);
+pub const PATIENCE: Duration = Duration::from_millis(300);
 const READ_AT_ONCE: u64 = 4 * 1024 * 1024;
 
 pub const HELD_BY_OTHERS: [i32; 4] = [
@@ -121,6 +121,15 @@ pub fn read_stable(
     path: &WPath,
     digest: Digest,
 ) -> Result<std::result::Result<Opened, Unreadable>> {
+    read_stable_within(PATIENCE, folder, path, digest)
+}
+
+pub fn read_stable_within(
+    patience: Duration,
+    folder: &Folder,
+    path: &WPath,
+    digest: Digest,
+) -> Result<std::result::Result<Opened, Unreadable>> {
     let full_path = folder.path(path);
     let unreadable = |error: &io::Error| Unreadable {
         path: path.clone(),
@@ -128,7 +137,7 @@ pub fn read_stable(
     };
     for _ in 0..ATTEMPTS {
         let seen_at = now();
-        let opened = win::retry_on(&HELD_BY_OTHERS, PATIENCE, || open_shared(&full_path));
+        let opened = win::retry_on(&HELD_BY_OTHERS, patience, || open_shared(&full_path));
         let file = match opened {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(Ok(Opened::Gone)),

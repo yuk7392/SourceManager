@@ -339,6 +339,29 @@ fn ignored_files_are_never_overwritten() {
 }
 
 #[test]
+fn recorded_files_in_an_ignored_folder_are_still_compared() {
+    let place = Place::new("repo-ignored-folder");
+    place.write("out/kept", "1");
+    place.write("out/deep/kept", "1");
+    place.write("out/deep/gone", "1");
+    place.commit("1");
+    place.write(".gitignore", "out/\n");
+    place.commit("ignore");
+    place.write("out/new", "1");
+    place.write("out/deep/new", "1");
+    place.write("out/other/new", "1");
+    assert_eq!(place.status(), Vec::<String>::new());
+    place.write("out/kept", "2");
+    place.write("out/deep/kept", "2");
+    place.delete("out/deep/gone");
+    assert_eq!(
+        place.status(),
+        ["-out/deep/gone", "*out/deep/kept", "*out/kept"]
+    );
+    place.assert_sound();
+}
+
+#[test]
 fn files_ignored_by_the_other_branch_stay_in_the_folder() {
     let place = Place::new("repo-left");
     place.write("a", "1");

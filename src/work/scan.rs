@@ -1,9 +1,11 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use super::background::Background;
 use super::folder::{Folder, KEPT_ATTRIBUTES, is_reserved_name};
 use super::listing::Stat;
 use super::read::{HELD_BY_OTHERS, Unreadable, is_gone, is_held_by_others};
@@ -27,18 +29,41 @@ pub struct ScannedFile {
 
 #[derive(Debug, Default)]
 pub struct Scan {
-    pub files: Vec<ScannedFile>,
+    files_by_worker: Vec<Vec<ScannedFile>>,
     pub links: Vec<WPath>,
     pub unreadable: Vec<Unreadable>,
 }
 
+impl Scan {
+    pub fn sorted_files(&self) -> Vec<&ScannedFile> {
+        let mut files: Vec<&ScannedFile> = self.files_by_worker.iter().flatten().collect();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        files
+    }
+}
+
+#[derive(Default)]
+struct Ignored {
+    files: Vec<ScannedFile>,
+    links: Vec<WPath>,
+    dirs: Vec<Job>,
+}
+
+#[derive(Default)]
+struct Found {
+    files: Vec<ScannedFile>,
+    links: Vec<WPath>,
+    unreadable: Vec<Unreadable>,
+    ignored: Ignored,
+}
+
 pub struct TrackedNames<'a> {
-    list: Box<dyn Fn() -> Vec<Vec<u16>> + Sync + 'a>,
+    list: Box<dyn Fn() -> Vec<Vec<u16>> + 'a>,
     folded: OnceLock<Vec<Vec<u16>>>,
 }
 
 impl<'a> TrackedNames<'a> {
-    pub fn new(list: impl Fn() -> Vec<Vec<u16>> + Sync + 'a) -> Self {
+    pub fn new(list: impl Fn() -> Vec<Vec<u16>> + 'a) -> Self {
         Self {
             list: Box::new(list),
             folded: OnceLock::new(),
@@ -98,28 +123,75 @@ struct Queue {
 }
 
 struct Walk<'a> {
-    tracked: &'a TrackedNames<'a>,
+    is_unwanted: &'a AtomicBool,
     queue: Mutex<Queue>,
     changed: Condvar,
 }
 
-pub fn scan(folder: &Folder, tracked: &TrackedNames) -> Result<Scan> {
+pub struct Scanning {
+    walker: Background<Result<Vec<Found>>>,
+}
+
+impl Scanning {
+    pub fn start(folder: &Folder) -> Self {
+        let top = Job {
+            dir: WPath::root(),
+            path: folder.root().to_path_buf(),
+            rules: Arc::new(IgnoreSet::new()),
+            is_ignored: false,
+        };
+        Self {
+            walker: Background::start(move |is_unwanted| walk(vec![top], is_unwanted)),
+        }
+    }
+
+    pub fn finish(self, tracked: &TrackedNames) -> Result<Scan> {
+        let mut parts = self.walker.finish().unwrap_or(Ok(Vec::new()))?;
+        let mut whole = Scan::default();
+        loop {
+            let mut dirs = Vec::new();
+            for mut part in parts {
+                whole.links.append(&mut part.links);
+                whole.unreadable.append(&mut part.unreadable);
+                let ignored = part.ignored;
+                let files = ignored.files.into_iter();
+                let kept = files.filter(|file| tracked.contains(&file.path)).collect();
+                whole.files_by_worker.extend([part.files, kept]);
+                let links = ignored.links.into_iter();
+                whole
+                    .links
+                    .extend(links.filter(|link| tracked.contains(link)));
+                let inner = ignored.dirs.into_iter();
+                dirs.extend(inner.filter(|job| tracked.has_inside(&job.dir)));
+            }
+
+            if dirs.is_empty() {
+                break;
+            }
+
+            parts = walk(dirs, &AtomicBool::new(false))?;
+        }
+
+        whole.links.sort_unstable();
+        whole
+            .unreadable
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(whole)
+    }
+}
+
+fn walk(jobs: Vec<Job>, is_unwanted: &AtomicBool) -> Result<Vec<Found>> {
     let walk = Walk {
-        tracked,
+        is_unwanted,
         queue: Mutex::new(Queue {
-            jobs: vec![Job {
-                dir: WPath::root(),
-                path: folder.root().to_path_buf(),
-                rules: Arc::new(IgnoreSet::new()),
-                is_ignored: false,
-            }],
+            jobs,
             running: 0,
             failure: None,
         }),
         changed: Condvar::new(),
     };
     let threads = thread_count().min(MOST_THREADS);
-    let parts: Vec<Scan> = std::thread::scope(|scope| {
+    let parts = std::thread::scope(|scope| {
         let workers: Vec<_> = (1..threads).map(|_| scope.spawn(|| walk.work())).collect();
         let mut parts = vec![walk.work()];
         for worker in workers {
@@ -136,30 +208,15 @@ pub fn scan(folder: &Folder, tracked: &TrackedNames) -> Result<Scan> {
         .queue
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(error) = queue.failure {
-        return Err(error);
+    match queue.failure {
+        Some(error) => Err(error),
+        None => Ok(parts),
     }
-
-    let mut whole = Scan::default();
-    for mut part in parts {
-        whole.files.append(&mut part.files);
-        whole.links.append(&mut part.links);
-        whole.unreadable.append(&mut part.unreadable);
-    }
-
-    whole
-        .files
-        .sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    whole.links.sort_unstable();
-    whole
-        .unreadable
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(whole)
 }
 
 impl Walk<'_> {
-    fn work(&self) -> Scan {
-        let mut found = Scan::default();
+    fn work(&self) -> Found {
+        let mut found = Found::default();
         let mut buffer = DirBuffer::new();
         let mut inner = Vec::new();
         while let Some(job) = self.next_job() {
@@ -167,6 +224,9 @@ impl Walk<'_> {
             self.finish_job(&mut inner, visited.err());
         }
 
+        found
+            .files
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
         found
     }
 
@@ -177,7 +237,8 @@ impl Walk<'_> {
     fn next_job(&self) -> Option<Job> {
         let mut queue = self.lock();
         loop {
-            if queue.failure.is_some() {
+            if queue.failure.is_some() || self.is_unwanted.load(Ordering::Relaxed) {
+                self.changed.notify_all();
                 return None;
             }
 
@@ -221,7 +282,7 @@ impl Walk<'_> {
         &self,
         job: &Job,
         buffer: &mut DirBuffer,
-        found: &mut Scan,
+        found: &mut Found,
         inner: &mut Vec<Job>,
     ) -> Result<()> {
         let listed = win::retry_on(&HELD_BY_OTHERS, PATIENCE, || {
@@ -262,24 +323,33 @@ impl Walk<'_> {
             let is_ignored =
                 job.is_ignored || rules.check(path.as_bytes(), entry.is_dir()) == Verdict::Ignored;
             if is_dir {
-                if !is_ignored || self.tracked.has_inside(&path) {
-                    inner.push(Job {
-                        path: child(&job.path, &entry.name),
-                        dir: path,
-                        rules: rules.clone(),
-                        is_ignored,
-                    });
-                }
-            } else if !is_ignored || self.tracked.contains(&path) {
-                if is_link {
-                    found.links.push(path);
+                let jobs = if is_ignored {
+                    &mut found.ignored.dirs
                 } else {
-                    found.files.push(ScannedFile {
-                        path,
-                        stat: stat_in(&entry),
-                        attributes: entry.attributes & KEPT_ATTRIBUTES,
-                    });
-                }
+                    &mut *inner
+                };
+                jobs.push(Job {
+                    path: child(&job.path, &entry.name),
+                    dir: path,
+                    rules: rules.clone(),
+                    is_ignored,
+                });
+                continue;
+            }
+
+            let (files, links) = if is_ignored {
+                (&mut found.ignored.files, &mut found.ignored.links)
+            } else {
+                (&mut found.files, &mut found.links)
+            };
+            if is_link {
+                links.push(path);
+            } else {
+                files.push(ScannedFile {
+                    path,
+                    stat: stat_in(&entry),
+                    attributes: entry.attributes & KEPT_ATTRIBUTES,
+                });
             }
         }
 
@@ -312,4 +382,42 @@ fn add_rules(job: &Job, entries: &[DirEntry]) -> Result<Arc<IgnoreSet>> {
     }
 
     Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    #[test]
+    fn a_walk_nobody_waits_for_ends() {
+        let root = std::env::temp_dir().join(format!("sm-scan-{}", std::process::id()));
+        let chain: PathBuf = (0..30).map(|_| "in").collect();
+        fs::create_dir_all(root.join(chain)).unwrap();
+        for number in 0..8 {
+            fs::create_dir(root.join(number.to_string())).unwrap();
+        }
+
+        let folder = Folder::open(&root).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for turn in 0..3000 {
+                let scanning = Scanning::start(&folder);
+                let wanted_for = Duration::from_micros(turn % 1000);
+                let started = Instant::now();
+                while started.elapsed() < wanted_for {
+                    std::hint::spin_loop();
+                }
+
+                drop(scanning);
+            }
+
+            let _ = sender.send(());
+        });
+        let ended = receiver.recv_timeout(Duration::from_secs(60));
+        let _ = fs::remove_dir_all(&root);
+        assert!(ended.is_ok());
+    }
 }

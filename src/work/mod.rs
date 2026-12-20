@@ -1,5 +1,6 @@
 mod access;
 mod apply;
+mod background;
 mod cache;
 mod dirs;
 pub mod failpoint;
@@ -16,8 +17,8 @@ pub use dirs::{Place, Surroundings};
 pub use folder::{Folder, KEPT_ATTRIBUTES, is_reserved_name, now, unix_ms};
 pub use listing::{Entry, Listing, Stat, WorkFile};
 pub use read::{Opened, Unreadable, read_stable, read_whole};
-pub use scan::{IGNORE_FILES, Scan, ScannedFile, TrackedNames, scan};
-pub use survey::Survey;
+pub use scan::{IGNORE_FILES, Scan, ScannedFile, Scanning, TrackedNames};
+pub use survey::{Survey, Surveying};
 pub use trees::{
     TreeChange, diff_trees, find_in_tree, find_matching, list_files, read_tree, write_tree,
 };
