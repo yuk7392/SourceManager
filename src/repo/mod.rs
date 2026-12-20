@@ -17,6 +17,7 @@ mod transaction;
 mod undo;
 mod verify;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -252,6 +253,21 @@ fn find_branch<'a>(state: &'a State, name: &str) -> Option<&'a Branch> {
             .iter()
             .find(|branch| names::is_same(&branch.name, name))
     })
+}
+
+fn dirs_above<'a>(paths: impl Iterator<Item = &'a WPath>) -> HashSet<WPath> {
+    let mut dirs = HashSet::new();
+    for path in paths {
+        let mut dir = path.parent();
+        while let Some(inside) = dir {
+            dir = inside.parent();
+            if !dirs.insert(inside) {
+                break;
+            }
+        }
+    }
+
+    dirs
 }
 
 fn branch_mut<'a>(state: &'a mut State, name: &str) -> Result<&'a mut Branch> {

@@ -304,6 +304,57 @@ fn log_follows_commits_and_files() {
 }
 
 #[test]
+fn files_ignored_on_the_other_branch_stay() {
+    let project = Project::with_commit("cli-switch-rules");
+    project.ok(&["switch", "-c", "other"]);
+    project.write("sub/deep/data.saved", "saved\n");
+    project.ok(&["commit", "-m", "saved"]);
+    project.write(".gitignore", "*.log\n/build/\n");
+    project.write("sub/.GITIGNORE", "*.tmp\n!keep.log\n");
+    project.write("sub/.smignore", "!keep.tmp\n");
+    project.write("sub/deep/.smignore", "data*\n");
+    project.write("away/.gitignore", "*\n");
+    project.ok(&["commit", "-m", "rules"]);
+    project.ok(&["switch", "main"]);
+    let left = [
+        "a.log",
+        "build/x/out.txt",
+        "new/b.log",
+        "sub/c.tmp",
+        "sub/deep/data.new",
+        "sub/deep/more/data",
+    ];
+    let taken = [
+        "a.tmp",
+        "deep/data",
+        "sub/data",
+        "sub/deep/data.saved",
+        "sub/deep/keep.log",
+        "sub/keep.log",
+        "sub/keep.tmp",
+    ];
+    for path in left.iter().chain(&taken) {
+        project.write(path, "mine\n");
+    }
+
+    project.ok(&["switch", "other"]);
+    for path in left {
+        assert_eq!(project.read(path), "mine\n", "{path}");
+    }
+
+    for path in taken {
+        let is_saved = path == "sub/deep/data.saved";
+        assert_eq!(project.path(path).exists(), is_saved, "{path}");
+    }
+
+    assert_eq!(project.read("sub/deep/data.saved"), "saved\n");
+    project.ok(&["switch", "main"]);
+    for path in left.iter().chain(&taken) {
+        assert_eq!(project.read(path), "mine\n", "{path}");
+    }
+}
+
+#[test]
 fn restore_brings_back_and_can_be_undone() {
     let project = Project::with_commit("cli-restore");
     project.write("a.txt", "second\n");

@@ -1,13 +1,13 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::branch::refuse_to_leave_merge;
 use super::commit::refuse_large_files;
 use super::names::{check_branch_name, find_commit};
 use super::transaction::{Plan, steps_to};
-use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
+use super::{Repo, branch_mut, dirs_above, find_branch, no_such_branch, tree_of};
 use crate::store::{Id, Ref, State, Store};
 use crate::text::ignore::IgnoreSet;
-use crate::work::{IGNORE_FILES, Listing, Step, diff_trees, find_in_tree, read_tree, write_tree};
+use crate::work::{IGNORE_FILES, Listing, Step, diff_trees, list_files, write_tree};
 use crate::wpath::{WPath, quote_for_shell};
 use crate::{Error, Result};
 
@@ -142,54 +142,37 @@ fn files_to_leave(store: &Store, listing: &Listing, target: Id) -> Result<BTreeS
         .filter(|entry| entry.head.is_none() && entry.file.is_some())
         .map(|entry| &entry.path)
         .collect();
-    let rules = rules_in_tree(store, target, &new_files)?;
-    let mut left = BTreeSet::new();
-    for path in new_files {
-        if rules.is_ignored(path.as_bytes(), false) && find_in_tree(store, target, path)?.is_none()
-        {
-            left.insert(path.clone());
-        }
+    if new_files.is_empty() {
+        return Ok(BTreeSet::new());
     }
 
-    Ok(left)
+    let saved = list_files(store, target)?;
+    let rules = rules_among(store, &saved, &dirs_above(new_files.iter().copied()))?;
+    let saved: HashSet<&WPath> = saved.iter().map(|(path, _)| path).collect();
+    Ok(new_files
+        .into_iter()
+        .filter(|path| rules.is_ignored(path.as_bytes(), false) && !saved.contains(path))
+        .cloned()
+        .collect())
 }
 
-fn rules_in_tree(store: &Store, tree: Id, paths: &[&WPath]) -> Result<IgnoreSet> {
-    let mut dirs = BTreeSet::new();
-    for path in paths {
-        let mut dir = path.parent();
-        while let Some(inside) = dir {
-            dir = inside.parent();
-            if !dirs.insert(inside) {
-                break;
-            }
+fn rules_among(store: &Store, saved: &[(WPath, Ref)], dirs: &HashSet<WPath>) -> Result<IgnoreSet> {
+    let mut files = BTreeMap::new();
+    for (path, content) in saved {
+        let name = path.name();
+        let order = IGNORE_FILES
+            .iter()
+            .position(|wanted| name.eq_ignore_ascii_case(wanted));
+        let dir = path.parent().filter(|dir| dirs.contains(dir));
+        if let (Some(order), Some(dir)) = (order, dir) {
+            let depth = dir.components().count();
+            files.entry((depth, dir, order)).or_insert(content);
         }
     }
 
-    let mut dirs: Vec<WPath> = dirs.into_iter().collect();
-    dirs.sort_by_key(|dir| dir.components().count());
-    let mut absent: HashSet<WPath> = HashSet::new();
     let mut rules = IgnoreSet::new();
-    for dir in dirs {
-        let is_below_absent = dir.parent().is_some_and(|parent| absent.contains(&parent));
-        let found = if is_below_absent {
-            None
-        } else {
-            find_in_tree(store, tree, &dir)?.filter(Ref::is_tree)
-        };
-        let Some(found) = found else {
-            absent.insert(dir);
-            continue;
-        };
-        let entries = read_tree(store, found.id)?.entries;
-        for wanted in IGNORE_FILES {
-            let file = entries
-                .iter()
-                .find(|entry| entry.name.eq_ignore_ascii_case(wanted) && !entry.target.is_tree());
-            if let Some(file) = file {
-                rules.push_file(dir.as_bytes(), &store.read_file_to_vec(&file.target)?);
-            }
-        }
+    for ((_, dir, _), content) in files {
+        rules.push_file(dir.as_bytes(), &store.read_file_to_vec(content)?);
     }
 
     Ok(rules)

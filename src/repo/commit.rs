@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::branch::say_where_shelved;
 use super::selection::Selection;
 use super::transaction::{Plan, Transaction};
-use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
+use super::{Change, LARGE_FILE, Repo, branch_mut, dirs_above, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
 use crate::work::{Entry, Listing, Opened, read_stable, write_tree};
 use crate::wpath::{WPath, quote_for_shell};
@@ -97,15 +96,9 @@ impl Repo {
             selection.contains(path) || selection.roots().any(|root| root.is_inside(path))
         })?;
         let is_saved = |entry: &&Entry| !entry.is_same_as_head() && selection.contains(&entry.path);
-        let mut new_dirs = HashSet::new();
-        for entry in survey.listing.entries.iter().filter(is_saved) {
-            let mut dir = entry.path.parent().filter(|_| entry.file.is_some());
-            while let Some(inside) = dir {
-                dir = inside.parent();
-                new_dirs.insert(inside);
-            }
-        }
-
+        let present = survey.listing.entries.iter().filter(is_saved);
+        let present = present.filter(|entry| entry.file.is_some());
+        let new_dirs = dirs_above(present.map(|entry| &entry.path));
         let saved: Vec<(WPath, Option<Ref>)> = survey
             .listing
             .entries
