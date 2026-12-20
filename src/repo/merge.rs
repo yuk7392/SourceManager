@@ -1,4 +1,4 @@
-use super::branch::refuse_during_merge;
+use super::branch::refuse_to_leave_merge;
 use super::history::ancestors;
 use super::merge_trees::{Labels, base_tree, merge_trees};
 use super::names::find_commit;
@@ -34,7 +34,7 @@ impl Repo {
         let transaction = self.begin_and_survey()?;
         let store = transaction.writer();
         let mut state = transaction.state().clone();
-        refuse_during_merge(&state, "다른 병합을 시작할")?;
+        refuse_to_leave_merge(&transaction, "다른 병합을 시작할")?;
         let theirs = find_commit(store, &state, name)?;
         let their_name =
             find_branch(&state, name).map_or_else(|| name.to_owned(), |branch| branch.name.clone());

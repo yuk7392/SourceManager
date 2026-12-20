@@ -606,6 +606,17 @@ fn merges_follow_the_rules() {
             .unwrap();
     });
     assert!(!place.exists("edited-deleted"));
+    let refused = message_of(
+        place
+            .repo()
+            .resolve(&[wpath("deleted-edited")], Resolution::AsIs),
+    );
+    assert!(refused.contains("--ours"), "{refused}");
+    place
+        .repo()
+        .resolve(&[wpath("deleted-edited")], Resolution::Theirs)
+        .unwrap();
+    assert_eq!(place.read("deleted-edited"), "2");
     place
         .repo()
         .resolve(

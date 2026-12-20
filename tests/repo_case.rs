@@ -103,11 +103,16 @@ fn a_new_file_keeps_the_name_of_its_folder() {
     place.delete("Dir/a");
     fs::remove_dir(place.path("Dir")).unwrap();
     place.write("dir/new", "never saved");
-    for typed in ["Dir/a", ""] {
-        assert_eq!(restore(&place, typed, None), ["+dir/a"], "{typed}");
-        assert_eq!(place.status(), ["-Dir/a", "+dir/a", "+dir/new"]);
-        place.repo().undo(false).unwrap();
-    }
+    assert_eq!(restore(&place, "Dir/a", None), ["+dir/a"]);
+    assert_eq!(place.status(), ["-Dir/a", "+dir/a", "+dir/new"]);
+    place.repo().undo(false).unwrap();
+    assert_eq!(restore(&place, "", None), ["+Dir/a"]);
+    assert_eq!(
+        place.status(),
+        ["+Dir/new"],
+        "the whole folder takes its saved name"
+    );
+    place.repo().undo(false).unwrap();
 
     place.delete("dir/new");
     place.write("dir/only.log", "ignored");

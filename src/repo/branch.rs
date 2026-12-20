@@ -169,17 +169,6 @@ pub fn say_where_shelved(transaction: &Transaction, paths: &[WPath]) -> Result<S
     Ok(text)
 }
 
-pub fn refuse_during_merge(state: &State, doing: &str) -> Result<()> {
-    if state.merge.is_none() {
-        return Ok(());
-    }
-
-    Err(Error::stopped(format!(
-        "병합하는 중에는 {doing} 수 없습니다.\n\
-         병합을 끝내거나 그만두는 방법은 `sm status`에 나옵니다."
-    )))
-}
-
 pub fn refuse_to_leave_merge(transaction: &Transaction, doing: &str) -> Result<()> {
     if transaction.state().merge.is_none() {
         return Ok(());
