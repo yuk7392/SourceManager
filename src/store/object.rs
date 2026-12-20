@@ -200,7 +200,7 @@ pub struct Op {
     pub state_after: Id,
     pub target: Id,
     pub below: Id,
-    pub redo: Vec<Id>,
+    pub redo_below: Id,
     pub changes: Vec<FileChange>,
 }
 
@@ -595,12 +595,8 @@ impl Object for Op {
             .id(&self.state_after)
             .id(&self.target)
             .id(&self.below)
-            .count(self.redo.len())?;
-        for id in &self.redo {
-            encoder.id(id);
-        }
-
-        encoder.count(self.changes.len())?;
+            .id(&self.redo_below)
+            .count(self.changes.len())?;
         for change in &self.changes {
             encoder
                 .short(change.path.as_bytes())?
@@ -633,7 +629,7 @@ impl Object for Op {
             state_after: reader.id()?,
             target: reader.id()?,
             below: reader.id()?,
-            redo: reader.list(32, Reader::id)?,
+            redo_below: reader.id()?,
             changes: reader.list(4, |reader| {
                 Some(FileChange {
                     path: reader.path()?,
@@ -751,7 +747,7 @@ mod tests {
             state_after: Id([3; 32]),
             target: Id([4; 32]),
             below: Id([5; 32]),
-            redo: vec![Id([6; 32])],
+            redo_below: Id([6; 32]),
             changes: vec![FileChange {
                 path: path("가/나.txt"),
                 before: Some(FileValue {
@@ -804,7 +800,7 @@ mod tests {
             state_after: Id([3; 32]),
             target: Id([4; 32]),
             below: Id([5; 32]),
-            redo: vec![Id([6; 32])],
+            redo_below: Id([6; 32]),
             changes: vec![FileChange {
                 path: path("p"),
                 before: None,
@@ -822,7 +818,6 @@ mod tests {
         expected.extend([3; 32]);
         expected.extend([4; 32]);
         expected.extend([5; 32]);
-        expected.extend([1, 0, 0, 0]);
         expected.extend([6; 32]);
         expected.extend([1, 0, 0, 0, 1, 0, b'p', 0, 1, 1, 7, 0, 0, 0, 0, 0, 0, 0]);
         expected.extend([7; 32]);

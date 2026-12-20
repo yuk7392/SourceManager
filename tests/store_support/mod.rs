@@ -109,7 +109,7 @@ pub fn record(writer: &Writer, label: &str, files: &Files) -> Result<Id> {
         state_after: state,
         target: Id::NONE,
         below: Id::NONE,
-        redo: Vec::new(),
+        redo_below: Id::NONE,
         changes,
     })
 }

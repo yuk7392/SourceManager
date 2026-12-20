@@ -350,7 +350,7 @@ mod tests {
             state_after: Id::NONE,
             target: Id::NONE,
             below: Id::NONE,
-            redo: Vec::new(),
+            redo_below: Id::NONE,
             changes: Vec::new(),
         })
     }
