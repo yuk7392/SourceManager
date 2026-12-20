@@ -25,12 +25,19 @@ pub struct ResolveOutcome {
 }
 
 pub struct StartedMerge {
-    pub undo_count: usize,
-    placed: HashMap<WPath, Option<Ref>>,
+    pub undo_count: Option<usize>,
+    placed: Option<HashMap<WPath, Option<Ref>>>,
 }
 
 impl StartedMerge {
-    pub fn find(store: &Store, head_id: Id, head: &Op) -> Result<Self> {
+    pub fn find(store: &Store, head_id: Id, head: &Op) -> Self {
+        Self::search(store, head_id, head).unwrap_or(Self {
+            undo_count: None,
+            placed: None,
+        })
+    }
+
+    fn search(store: &Store, head_id: Id, head: &Op) -> Result<Self> {
         let mut next = Tops::after(head_id, head).undo;
         let mut undo_count = 0;
         while !next.is_none() {
@@ -46,12 +53,13 @@ impl StartedMerge {
             }
 
             let content = |value: FileValue| value.content;
+            let placed = op
+                .file_changes()
+                .map(|change| (change.path.clone(), change.after.map(content)))
+                .collect();
             return Ok(Self {
-                undo_count,
-                placed: op
-                    .file_changes()
-                    .map(|change| (change.path.clone(), change.after.map(content)))
-                    .collect(),
+                undo_count: Some(undo_count),
+                placed: Some(placed),
             });
         }
 
@@ -61,12 +69,20 @@ impl StartedMerge {
     }
 
     fn placed(&self, conflict: &Conflict) -> Option<Ref> {
-        let placed = self.placed.get(&conflict.path);
-        placed.copied().unwrap_or(conflict.ours)
+        match &self.placed {
+            Some(placed) => {
+                let content = placed.get(&conflict.path);
+                content.copied().unwrap_or(conflict.ours)
+            }
+            None => conflict.ours.or(conflict.theirs),
+        }
     }
 
     pub fn has_marks(&self, conflict: &Conflict) -> bool {
-        self.placed(conflict) != conflict.ours.or(conflict.theirs)
+        match self.placed {
+            Some(_) => self.placed(conflict) != conflict.ours.or(conflict.theirs),
+            None => conflict.ours.is_some() && conflict.theirs.is_some(),
+        }
     }
 }
 
@@ -174,7 +190,7 @@ fn step_to(path: &WPath, before: Option<WorkFile>, wanted: Option<Ref>) -> Optio
 fn refuse_unsettled(transaction: &Transaction, merge: &Merge, chosen: &[usize]) -> Result<()> {
     let folder = transaction.folder();
     let (head_id, head) = transaction.head_op();
-    let started = StartedMerge::find(transaction.writer(), head_id, head)?;
+    let started = StartedMerge::find(transaction.writer(), head_id, head);
     let mut marked = String::new();
     let mut untouched = Vec::new();
     let mut unreadable = Vec::new();

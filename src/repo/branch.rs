@@ -186,10 +186,10 @@ pub fn refuse_to_leave_merge(transaction: &Transaction, doing: &str) -> Result<(
     }
 
     let (head_id, head) = transaction.head_op();
-    let started = StartedMerge::find(transaction.writer(), head_id, head)?;
+    let started = StartedMerge::find(transaction.writer(), head_id, head);
     let times = match started.undo_count {
-        1 => String::new(),
-        count => format!("{count}번 "),
+        None | Some(1) => String::new(),
+        Some(count) => format!("{count}번 "),
     };
     Err(Error::stopped(format!(
         "병합하는 중에는 {doing} 수 없습니다.\n\

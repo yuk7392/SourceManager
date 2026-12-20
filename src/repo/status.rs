@@ -21,7 +21,7 @@ pub struct MergeStatus {
     pub branch: String,
     pub commit: Id,
     pub conflicts: Vec<ConflictStatus>,
-    pub undo_count: usize,
+    pub undo_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +70,7 @@ impl Repo {
             changes: unsaved_changes(&survey.listing),
             links: survey.links,
             unreadable: survey.unreadable,
-            merge: describe_merge(&reading)?,
+            merge: describe_merge(&reading),
             interrupted: describe_interrupted(&reading),
             is_another_command_running,
             branches_with_shelf: reading
@@ -104,12 +104,10 @@ pub fn unsaved_changes(listing: &Listing) -> Vec<Change> {
         .collect()
 }
 
-fn describe_merge(reading: &Reading) -> Result<Option<MergeStatus>> {
-    let Some(merge) = &reading.state.merge else {
-        return Ok(None);
-    };
-    let started = StartedMerge::find(&reading.store, reading.op_id, &reading.op)?;
-    Ok(Some(MergeStatus {
+fn describe_merge(reading: &Reading) -> Option<MergeStatus> {
+    let merge = reading.state.merge.as_ref()?;
+    let started = StartedMerge::find(&reading.store, reading.op_id, &reading.op);
+    Some(MergeStatus {
         undo_count: started.undo_count,
         branch: merge.branch.clone(),
         commit: merge.commit,
@@ -124,7 +122,7 @@ fn describe_merge(reading: &Reading) -> Result<Option<MergeStatus>> {
                 has_marks: started.has_marks(conflict),
             })
             .collect(),
-    }))
+    })
 }
 
 fn describe_interrupted(reading: &Reading) -> Option<Interrupted> {

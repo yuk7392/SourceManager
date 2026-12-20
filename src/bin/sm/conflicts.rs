@@ -64,8 +64,8 @@ pub fn guide(screen: &mut Screen, repo: &Repo, merge: &MergeStatus) {
     }
 
     let label = match merge.undo_count {
-        1 => "병합을 그만두려면".to_owned(),
-        count => format!("병합을 그만두려면 ({count}번 실행)"),
+        None | Some(1) => "병합을 그만두려면".to_owned(),
+        Some(count) => format!("병합을 그만두려면 ({count}번 실행)"),
     };
     screen.hints(&[(&label, "sm undo")]);
 }

@@ -145,3 +145,29 @@ fn marked_and_unmarked_conflicts_are_explained_together() {
     has(&said, &["picture.bin", "sm resolve <파일> --ours"]);
     assert!(!said.contains("a.txt"), "{said}");
 }
+
+#[test]
+fn the_status_of_a_merge_outlives_the_record_of_its_start() {
+    let project = unmarked("cli-merge-record");
+    let data = project.path(".sm/data/000000.dat");
+    project.run(&["merge", "side"]);
+    let end = fs::metadata(&data).unwrap().len() as usize;
+    project.ok(&["resolve", "picture.bin", "--ours"]);
+    let mut bytes = fs::read(&data).unwrap();
+    for byte in &mut bytes[end - 40..end - 8] {
+        *byte ^= 0x55;
+    }
+
+    fs::write(&data, bytes).unwrap();
+    let said = project.run(&["verify"]);
+    assert!(said.out.contains("손상되었습니다"), "{said:?}");
+    let said = project.ok(&["status"]);
+    let gone = "ours-gone.txt  (지금 브랜치에서는 지운 파일";
+    has(&said, &[gone, "병합을 그만두려면"]);
+    let said = project.ok(&["status", "--json"]);
+    has(&said, &["\"path\":\"theirs-gone.txt\""]);
+    let said = project.stopped(&["switch", "side"]);
+    has(&said, &["병합하는 중에는 브랜치를 옮길 수 없습니다"]);
+    project.ok(&["resolve", ".", "--theirs"]);
+    project.ok(&["commit", "-m", "merged"]);
+}
