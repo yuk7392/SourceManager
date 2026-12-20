@@ -40,3 +40,49 @@ fn an_empty_path_is_a_mistake_and_changes_nothing() {
     project.ok(&["restore", "."]);
     assert_eq!(project.status(), ["+b.txt"]);
 }
+
+#[test]
+fn shown_commands_name_exactly_what_was_typed() {
+    let project = Project::with_commit("cli-pasted");
+    let large = fs::File::create(project.path("$내 model.bin")).unwrap();
+    large.set_len(100 * 1024 * 1024).unwrap();
+    drop(large);
+    project.write("b.txt", "1\n");
+    let said = project.stopped(&["commit", "-m", "x", "$내 model.bin", "b.txt"]);
+    has(
+        &said,
+        &[
+            "sm ignore '/$내 model.bin'\n",
+            "sm commit -m \"설명\" --include-large '$내 model.bin' b.txt\n",
+            "취소해도 .sm 폴더의 용량은 줄지 않습니다",
+        ],
+    );
+    has(
+        &project.stopped(&["commit", "-m", "x"]),
+        &["sm commit -m \"설명\" --include-large\n"],
+    );
+    let said = project.ok(&["branch", "수정(1)"]);
+    has(&said, &["sm switch \"수정(1)\""]);
+    has(
+        &project.stopped(&["switch", "수정(1)"]),
+        &["sm switch \"수정(1)\" --include-large\n"],
+    );
+    project.delete("$내 model.bin");
+    project.ok(&["switch", "-c", "고침(2)"]);
+    project.ok(&["commit", "-m", "second"]);
+    project.ok(&["switch", "main"]);
+    has(
+        &project.stopped(&["branch", "-d", "고침(2)"]),
+        &["sm branch -D \"고침(2)\""],
+    );
+    has(
+        &project.stopped(&["switch", "새(2)"]),
+        &["sm switch -c \"새(2)\""],
+    );
+
+    project.write("내 문서.txt", "1\n");
+    has(
+        &project.stopped(&["diff", "HEAD", "내 문서.txt"]),
+        &["sm diff HEAD -- \"내 문서.txt\"\n"],
+    );
+}

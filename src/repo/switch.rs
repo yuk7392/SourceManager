@@ -7,7 +7,7 @@ use super::{Repo, branch_mut, find_branch, no_such_branch, tree_of};
 use crate::store::{Id, Ref, Store};
 use crate::text::ignore::IgnoreSet;
 use crate::work::{IGNORE_FILES, Listing, Step, diff_trees, find_in_tree, read_tree, write_tree};
-use crate::wpath::WPath;
+use crate::wpath::{WPath, quote_for_shell};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,8 @@ impl Repo {
             .ok_or_else(|| {
                 let message = no_such_branch(name).message;
                 Error::stopped(format!(
-                    "{message}\n새로 만들며 옮기려면: sm switch -c {name}"
+                    "{message}\n새로 만들며 옮기려면: sm switch -c {}",
+                    quote_for_shell(name.to_owned())
                 ))
             })?
             .clone();
@@ -56,7 +57,10 @@ impl Repo {
                 &survey.listing,
                 |path| !left.contains(path),
                 "브랜치를 옮기지 않았고 바뀐 것은 없습니다",
-                &format!("sm switch {} --include-large", target.name),
+                &format!(
+                    "sm switch {} --include-large",
+                    quote_for_shell(target.name.clone())
+                ),
             )?;
         }
 

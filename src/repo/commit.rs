@@ -6,7 +6,7 @@ use super::transaction::{Plan, Transaction};
 use super::{Change, LARGE_FILE, Repo, branch_mut, theirs_tree, timestamp};
 use crate::store::{Commit, Id, Ref};
 use crate::work::{Entry, Listing, read_stable, write_tree};
-use crate::wpath::WPath;
+use crate::wpath::{WPath, quote_for_shell};
 use crate::{Error, ErrorKind, Result};
 
 #[derive(Debug, Clone, Default)]
@@ -62,12 +62,18 @@ impl Repo {
         let theirs = theirs_tree(transaction.writer(), transaction.state())?;
         let mut survey = transaction.survey(&[theirs])?;
         if !options.include_large {
+            let folder = transaction.folder();
+            let typed: String = options
+                .paths
+                .iter()
+                .map(|path| format!(" {}", folder.show(path)))
+                .collect();
             refuse_large_files(
                 &transaction,
                 &survey.listing,
                 |path| selection.contains(path),
                 "저장된 것은 없습니다",
-                "sm commit -m \"설명\" --include-large",
+                &format!("sm commit -m \"설명\" --include-large{typed}"),
             )?;
         }
 
@@ -197,7 +203,8 @@ pub fn refuse_large_files(
     Err(Error::stopped(format!(
         "100MB 이상인 새 파일이 있어 멈췄습니다. {what_happened}.{list}\n\
          제외하려면:        sm ignore{patterns}\n\
-         그대로 저장하려면: {retry}"
+         그대로 저장하려면: {retry}\n\
+         한 번 저장하면 취소해도 .sm 폴더의 용량은 줄지 않습니다."
     )))
 }
 
@@ -244,11 +251,7 @@ fn as_pattern(path: &WPath) -> String {
         pattern.insert(0, '/');
     }
 
-    if pattern.contains(|letter: char| letter.is_whitespace() || letter == '\'') {
-        pattern = format!("\"{pattern}\"");
-    }
-
-    pattern
+    quote_for_shell(pattern)
 }
 
 #[cfg(test)]
@@ -260,6 +263,7 @@ mod tests {
         let pattern = |path: &str| as_pattern(&WPath::from_bytes(path.into()).unwrap());
         assert_eq!(pattern("models/a.bin"), "models/a.bin");
         assert_eq!(pattern("a.bin"), "/a.bin");
+        assert_eq!(pattern("$'a.bin"), "'/$''a.bin'");
         assert_eq!(pattern("#1 [x].bin"), "\"/#1 \\[x\\].bin\"");
         assert_eq!(with_commas(4766), "4,766");
         assert_eq!(with_commas(100), "100");

@@ -103,8 +103,12 @@ pub fn to_display(bytes: &[u8]) -> String {
 }
 
 pub fn quote_for_shell(text: String) -> String {
+    if text.contains(['$', '`']) {
+        return format!("'{}'", text.replace('\'', "''"));
+    }
+
     let is_split_by_shells =
-        |letter: char| letter.is_whitespace() || "&()',;`{}@#%^=+!$".contains(letter);
+        |letter: char| letter.is_whitespace() || "&()',;{}@#%^=+!".contains(letter);
     if text.contains(is_split_by_shells) {
         format!("\"{text}\"")
     } else {

@@ -20,9 +20,14 @@ pub const COMMAND: Command = Command {
             value: Some("<이름>"),
             summary: "새 브랜치를 만들며 옮깁니다",
         },
-        INCLUDE_LARGE,
+        Opt {
+            name: INCLUDE_LARGE.name,
+            value: None,
+            summary: "100MB 이상인 새 파일도 보관하며 옮깁니다",
+        },
     ],
     notes: "저장하지 않은 변경은 원래 브랜치에 보관하고, 그 브랜치로 돌아오면 되살립니다.\n\
+            보관할 것에 100MB 이상인 새 파일이 있으면 옮기지 않고 멈춥니다.\n\
             -c로 새 브랜치를 만들며 옮길 때는 저장하지 않은 변경이 따라갑니다.\n\
             잘못 옮겼으면 sm undo로 돌아갑니다.",
     run,

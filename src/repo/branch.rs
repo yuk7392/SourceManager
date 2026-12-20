@@ -5,6 +5,7 @@ use super::transaction::{Plan, Transaction};
 use super::{Repo, find_branch, head_commit, no_such_branch, tree_of};
 use crate::store::{Branch, Commit, Id, State, Store};
 use crate::work::diff_trees;
+use crate::wpath::quote_for_shell;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +99,7 @@ impl Repo {
                      그래도 지우려면: sm branch -D {}",
                     branch.name,
                     reasons.join("와 "),
-                    branch.name
+                    quote_for_shell(branch.name.clone())
                 )));
             }
         }

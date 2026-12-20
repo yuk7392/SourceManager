@@ -1,6 +1,7 @@
 use sourcemanager::Result;
 use sourcemanager::repo::BranchInfo;
 use sourcemanager::text::json::Json;
+use sourcemanager::wpath::quote_for_shell;
 
 use crate::arguments::{Arguments, JSON, Opt};
 use crate::command::{Command, Ending, Group, Takes, misused, open_repo};
@@ -66,7 +67,7 @@ fn create(name: &str, at: Option<&str>, screen: &mut Screen) -> Result<Ending> {
     let commit = open_repo()?.create_branch(name, at)?;
     let id = screen.paint(Style::Notice, &commit.short());
     screen.line(format!("{name} 브랜치를 만들었습니다. ({id}에서 갈라짐)"));
-    let switch = format!("sm switch {name}");
+    let switch = format!("sm switch {}", quote_for_shell(name.to_owned()));
     screen.hints(&[("이 브랜치로 옮기려면", &switch)]);
     Ok(Ending::Finished)
 }
