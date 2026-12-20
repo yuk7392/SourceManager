@@ -305,6 +305,10 @@ impl Writer {
         self.store.index.save(self.store.head.end);
     }
 
+    pub fn save_cache(&self, bytes: &[u8]) {
+        replace_cache(&self.store.layout, bytes);
+    }
+
     pub fn finish(mut self) {
         if self.pending().is_none() {
             let _ = self.clear_journal();
@@ -312,6 +316,26 @@ impl Writer {
 
         self.save_index();
     }
+}
+
+pub fn replace_cache(layout: &Layout, bytes: &[u8]) -> bool {
+    let create_temporary = || {
+        let mut nonce = [0; 8];
+        win::fill_random(&mut nonce).ok()?;
+        create_dir(&layout.tmp_dir()).ok()?;
+        let name = format!("cache-{:016x}", u64::from_le_bytes(nonce));
+        win::create_for_move(&layout.tmp_dir().join(name)).ok()
+    };
+    let Some(file) = create_temporary() else {
+        return false;
+    };
+    let placed = write_at(&file, 0, bytes)
+        .and_then(|()| retry(|| win::rename_open_file(&file, &layout.cache(), true)));
+    if placed.is_err() {
+        let _ = win::delete_open_file(&file);
+    }
+
+    placed.is_ok()
 }
 
 pub fn prepare_for_writing(store: &Store) -> Result<()> {

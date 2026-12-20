@@ -198,16 +198,22 @@ pub fn write_at(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
 
 const LOCK_PATIENCE_MS: [u64; 5] = [1, 4, 10, 15, 20];
 
+fn open_lock(layout: &Layout) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(layout.lock())
+}
+
+pub fn try_lock(layout: &Layout) -> Option<File> {
+    open_lock(layout).ok()
+}
+
 pub fn acquire_lock(layout: &Layout) -> Result<File> {
     let path = layout.lock();
-    let open = || {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(&path)
-    };
+    let open = || open_lock(layout);
     let is_held = |error: &io::Error| error.raw_os_error() == Some(win::ERROR_SHARING_VIOLATION);
 
     for delay_ms in LOCK_PATIENCE_MS {

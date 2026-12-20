@@ -146,11 +146,15 @@ fn newest(sheets: &[Option<Head>; 2]) -> Option<(usize, Head)> {
     sheets[index].map(|head| (index, head))
 }
 
+pub fn newest_sheet(layout: &Layout, project: &ProjectId) -> Result<Option<Head>> {
+    let sheets = read_sheets(layout, project)?;
+    Ok(newest(&sheets).map(|(_, head)| head))
+}
+
 pub fn read_head(layout: &Layout, project: &ProjectId) -> Result<Head> {
     const ATTEMPTS: usize = 40;
     for attempt in 0..ATTEMPTS {
-        let sheets = read_sheets(layout, project)?;
-        if let Some((_, head)) = newest(&sheets) {
+        if let Some(head) = newest_sheet(layout, project)? {
             return Ok(head);
         }
 

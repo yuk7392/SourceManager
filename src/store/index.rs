@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -275,6 +276,28 @@ impl Segment {
         }
 
         Ok(None)
+    }
+
+    fn entries_in(&self, range: &RangeInclusive<Id>) -> Lookup<Vec<Entry>> {
+        let (low, high) = (prefix_of(range.start()), prefix_of(range.end()));
+        let first = self
+            .page_starts
+            .partition_point(|&start| start < low)
+            .saturating_sub(1);
+        let end = self.page_starts.partition_point(|&start| start <= high);
+        let mut entries = Vec::new();
+        let mut page = Page::new();
+        for number in first..end {
+            self.load(number, &mut page)?;
+            for slot in 0..page.count {
+                let entry = Entry::from_bytes(page.entry(slot)).ok_or(IndexDamaged)?;
+                if range.contains(&entry.id) {
+                    entries.push(entry);
+                }
+            }
+        }
+
+        Ok(entries)
     }
 
     fn readable_entries(&self) -> Vec<Entry> {
@@ -569,6 +592,20 @@ impl Index {
         }
 
         Ok(wanted.is_empty())
+    }
+
+    pub fn entries_in(&self, range: &RangeInclusive<Id>) -> Lookup<Vec<Entry>> {
+        let (mut entries, segments) = {
+            let contents = self.read();
+            let recent = contents.recent.values().copied();
+            let entries: Vec<Entry> = recent.filter(|entry| range.contains(&entry.id)).collect();
+            (entries, contents.segments.clone())
+        };
+        for segment in segments.iter() {
+            entries.extend(segment.entries_in(range)?);
+        }
+
+        Ok(entries)
     }
 
     pub fn find_recent(&self, id: &Id) -> Option<Entry> {

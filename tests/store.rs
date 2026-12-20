@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sourcemanager::store::{
-    Branch, Cause, ChunkList, Commit, Conflict, FileChange, FileValue, Id, JournalState, Merge, Op,
-    OpKind, Ref, RefKind, State, Store, Timestamp, Tree, TreeEntry, Writer, compute_ref,
+    Branch, Cause, ChunkList, Commit, Conflict, FileChange, FileValue, Id, JournalState, Kind,
+    Merge, Op, OpKind, Ref, RefKind, State, Store, Timestamp, Tree, TreeEntry, Writer, compute_ref,
     parallel_map,
 };
 use sourcemanager::wpath::WPath;
@@ -1396,4 +1396,126 @@ fn a_locked_part_of_a_file_is_not_counted_as_damage() {
         });
         assert_intact(&store);
     });
+}
+
+#[test]
+fn info_reads_only_the_record_header() {
+    let temp = TempDir::new("info");
+    let root = temp.root();
+    let text = b"repeat ".repeat(1000);
+    let op = create(&root, "init", &vec![("a.txt".into(), text.clone())]);
+    let content = compute_ref(&mut text.as_slice()).unwrap();
+    let store = Store::open(&root).unwrap();
+    let info = store.info(&content.id).unwrap().unwrap();
+    assert_eq!((info.kind, info.size), (Kind::Blob, 7000));
+    assert!(info.stored_size < 7000);
+    assert_eq!(store.info(&op).unwrap().unwrap().kind, Kind::Op);
+    assert_eq!(store.info(&Id([7; 32])).unwrap(), None);
+    assert_eq!(store.info(&Id::NONE).unwrap(), None);
+
+    let data = root.join("data/000000.dat");
+    let mut bytes = fs::read(&data).unwrap();
+    let id_at = bytes
+        .windows(32)
+        .position(|window| window == content.id.0)
+        .unwrap();
+    bytes[id_at - 16 + 56 + 3] ^= 0x55;
+    fs::write(&data, bytes).unwrap();
+    let store = Store::open(&root).unwrap();
+    assert!(store.read_file_to_vec(&content).is_err());
+    assert_eq!(store.info(&content.id).unwrap(), Some(info));
+}
+
+#[test]
+fn ids_are_found_by_their_first_digits() {
+    let temp = TempDir::new("prefix");
+    let root = temp.root();
+    let files = small_files("a", 3000);
+    create(&root, "init", &files);
+    append(&root, "more", &small_files("b", 100));
+    let mut expected: Vec<Id> = [files, small_files("b", 100)]
+        .concat()
+        .iter()
+        .map(|(_, text)| compute_ref(&mut text.as_slice()).unwrap().id)
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+
+    let check = |store: &Store| {
+        let found = |prefix: &str| store.ids_with_prefix(Kind::Blob, prefix).unwrap();
+        assert_eq!(found(""), expected);
+        for id in expected.iter().step_by(97) {
+            let text = id.to_string();
+            for length in [1, 2, 3, 7, 16, 17, 63, 64] {
+                let prefix = &text[..length];
+                let wanted: Vec<Id> = expected
+                    .iter()
+                    .filter(|id| id.to_string().starts_with(prefix))
+                    .copied()
+                    .collect();
+                assert_eq!(found(prefix), wanted, "{prefix}");
+                assert_eq!(found(&prefix.to_uppercase()), wanted, "{prefix}");
+            }
+
+            assert!(store.ids_with_prefix(Kind::Tree, &text).unwrap().is_empty());
+            assert!(found(&format!("{text}0")).is_empty());
+        }
+
+        assert!(found("xyz").is_empty());
+        let ops = store.ids_with_prefix(Kind::Op, "").unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops.contains(&store.head().op));
+    };
+    check(&Store::open(&root).unwrap());
+    break_index_pages(&root);
+    check(&Store::open(&root).unwrap());
+
+    let mut writer = Writer::open(&root).unwrap();
+    let cut = record(&writer, "cut", &Vec::new()).unwrap();
+    writer.write_journal(&cut).unwrap();
+    assert!(!writer.ids_with_prefix(Kind::Op, "").unwrap().contains(&cut));
+    drop(writer);
+    let store = Store::open(&root).unwrap();
+    assert!(store.info(&cut).unwrap().is_some());
+    assert!(!store.ids_with_prefix(Kind::Op, "").unwrap().contains(&cut));
+}
+
+#[test]
+fn the_cache_is_replaced_only_when_nothing_else_changed() {
+    let temp = TempDir::new("cache");
+    let root = temp.root();
+    create(&root, "init", &Vec::new());
+    let store = Store::open(&root).unwrap();
+    let cached = || fs::read(store.cache_path()).ok();
+    assert!(store.try_save_cache(b"one"));
+    assert_eq!(cached().unwrap(), b"one");
+    assert!(store.try_save_cache(b"two"));
+    assert_eq!(cached().unwrap(), b"two");
+
+    let mut writer = Writer::open(&root).unwrap();
+    assert!(!store.try_save_cache(b"while locked"));
+    writer.save_cache(b"three");
+    assert_eq!(cached().unwrap(), b"three");
+    let cut = record(&writer, "cut", &Vec::new()).unwrap();
+    writer.write_journal(&cut).unwrap();
+    drop(writer);
+    assert!(!store.try_save_cache(b"with a journal"));
+    let interrupted = Store::open(&root).unwrap();
+    assert!(!interrupted.try_save_cache(b"with a journal"));
+    settle(&root);
+    assert!(!store.try_save_cache(b"after another op"));
+    assert_eq!(cached().unwrap(), b"three");
+
+    let draft = root.join("tmp/draft");
+    fs::write(&draft, b"kept").unwrap();
+    assert!(Store::open(&root).unwrap().try_save_cache(b"four"));
+    assert_eq!(cached().unwrap(), b"four");
+    assert_eq!(fs::read(&draft).unwrap(), b"kept");
+    assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 1);
+
+    fs::remove_file(root.join("cache")).unwrap();
+    fs::create_dir(root.join("cache")).unwrap();
+    let writer = Writer::open(&root).unwrap();
+    writer.save_cache(b"cannot be placed");
+    assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
 }

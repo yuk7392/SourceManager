@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use super::message;
 use crate::codec::chunker::MAX_CHUNK;
@@ -14,6 +15,19 @@ const KEPT_ATTRIBUTES: u32 =
 pub struct Id(pub [u8; 32]);
 
 impl Id {
+    pub fn range_of_prefix(hex_prefix: &str) -> Option<RangeInclusive<Self>> {
+        let (mut low, mut high) = ([0; 32], [0xFF; 32]);
+        for (index, digit) in hex_prefix.chars().enumerate() {
+            let value = digit.to_digit(16)? as u8;
+            let byte = index / 2;
+            let (shift, rest) = if index % 2 == 0 { (4, 0x0F) } else { (0, 0xF0) };
+            *low.get_mut(byte)? |= value << shift;
+            high[byte] = high[byte] & rest | value << shift;
+        }
+
+        Some(Self(low)..=Self(high))
+    }
+
     pub const NONE: Id = Id([0; 32]);
 
     pub fn of(kind: Kind, payload: &[u8]) -> Self {

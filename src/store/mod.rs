@@ -32,7 +32,7 @@ use content::lock;
 use files::{Appender, DataFiles};
 use head::JournalFile;
 use index::{Entry, Index, load_segments};
-use layout::{Layout, is_lock_held, is_missing, read_format};
+use layout::{Layout, is_lock_held, is_missing, read_format, try_lock};
 use record::{HEADER_LENGTH, RecordHeader, is_unreadable_media, read_fully};
 
 use crate::{Error, Result};
@@ -55,6 +55,13 @@ pub struct Store {
     appender: Mutex<Appender>,
     rebuilding: Mutex<()>,
     is_rebuilt: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub kind: Kind,
+    pub size: u64,
+    pub stored_size: u64,
 }
 
 type Record = (RecordHeader, Vec<u8>);
@@ -172,6 +179,68 @@ impl Store {
 
             self.rebuild_index()?;
         }
+    }
+
+    pub fn info(&self, id: &Id) -> Result<Option<ObjectInfo>> {
+        loop {
+            let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
+            match self.index.find(id) {
+                Ok(None) => return Ok(None),
+                Ok(Some(entry)) => {
+                    let found = self
+                        .read_record(&entry, HEADER_LENGTH)?
+                        .map_err(|error| self.files.error(entry.position.file, error))?;
+                    if let Some((header, _)) = found {
+                        return Ok(Some(ObjectInfo {
+                            kind: header.kind,
+                            size: header.raw_length as u64,
+                            stored_size: header.stored_length as u64,
+                        }));
+                    }
+                }
+                Err(_) => {}
+            }
+            if was_rebuilt {
+                return Err(message::damaged_record());
+            }
+
+            self.rebuild_index()?;
+        }
+    }
+
+    pub fn ids_with_prefix(&self, kind: Kind, hex_prefix: &str) -> Result<Vec<Id>> {
+        let Some(range) = Id::range_of_prefix(hex_prefix) else {
+            return Ok(Vec::new());
+        };
+        loop {
+            let was_rebuilt = self.is_rebuilt.load(Ordering::Acquire);
+            if let Ok(entries) = self.index.entries_in(&range) {
+                let published = entries
+                    .iter()
+                    .filter(|entry| entry.kind == kind && entry.position < self.head.end);
+                let mut ids: Vec<Id> = published.map(|entry| entry.id).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                return Ok(ids);
+            }
+
+            if was_rebuilt {
+                return Err(message::damaged_record());
+            }
+
+            self.rebuild_index()?;
+        }
+    }
+
+    pub fn try_save_cache(&self, bytes: &[u8]) -> bool {
+        let Some(_lock) = try_lock(&self.layout) else {
+            return false;
+        };
+        let (layout, project) = (&self.layout, &self.project);
+        let is_unchanged = read_format(layout).is_ok_and(|found| found == *project)
+            && head::newest_sheet(layout, project).is_ok_and(|head| head == Some(self.head))
+            && head::read_journal(layout, project).is_ok_and(|file| file == JournalFile::Absent);
+        is_unchanged && writer::replace_cache(layout, bytes)
     }
 
     pub fn read_file(
