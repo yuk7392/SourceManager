@@ -415,29 +415,9 @@ fn an_interrupted_command_stays_readable_until_it_is_settled() {
     assert!(!temp.root().join("journal").exists());
     let store = Store::open(&temp.root()).unwrap();
     assert_eq!(*store.journal(), JournalState::Clean);
-    assert_eq!(history(&store), ["init", "undo"]);
+    assert_eq!(history(&store), ["init", "cut", "undo"]);
     assert_holds(&store, &cut, &files);
     assert_intact(&store);
-}
-
-#[test]
-fn an_interrupted_op_can_be_published_as_it_is() {
-    let temp = TempDir::new("adopt");
-    create(&temp.root(), "init", &Vec::new());
-    let mut writer = Writer::open(&temp.root()).unwrap();
-    let cut = record(&writer, "cut", &small_files("cut", 5)).unwrap();
-    writer.write_journal(&cut).unwrap();
-    drop(writer);
-
-    let mut writer = Writer::open(&temp.root()).unwrap();
-    writer.publish(&cut).unwrap();
-    assert!(temp.root().join("journal").exists());
-    let undo = record(&writer, "undo", &Vec::new()).unwrap();
-    writer.write_journal(&undo).unwrap();
-    writer.publish(&undo).unwrap();
-    writer.finish();
-    let store = Store::open(&temp.root()).unwrap();
-    assert_eq!(history(&store), ["init", "cut", "undo"]);
 }
 
 #[test]
@@ -814,7 +794,7 @@ fn memory_child() {
     let mut stream = Stream::new(size);
     let stored = writer.put_file(&mut stream).unwrap();
     writer.flush().unwrap();
-    println!("\nwrite={}", win::peak_memory().unwrap());
+    println!("\nwrite={}", peak_memory());
     let mut expected = Stream::new(size);
     let mut scratch = Vec::new();
     writer
@@ -826,9 +806,9 @@ fn memory_child() {
         })
         .unwrap();
     assert_eq!(expected.left, 0);
-    println!("\nread={}", win::peak_memory().unwrap());
+    println!("\nread={}", peak_memory());
     assert!(writer.check(&mut |_, _| {}).unwrap().is_intact());
-    println!("\ncheck={}", win::peak_memory().unwrap());
+    println!("\ncheck={}", peak_memory());
 }
 
 #[test]
@@ -874,6 +854,7 @@ fn killing_at_random_moments_loses_nothing() {
     create(&temp.root(), "init", &small_files("a", 200));
     let mut noise = Noise::new(11);
     let mut total = 0;
+    let mut settled = 0;
     for _ in 0..25 {
         let mut child = child("endless_writer_child", &temp.root()).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(60 + noise.next() % 150));
@@ -887,16 +868,18 @@ fn killing_at_random_moments_loses_nothing() {
 
         let store = Store::open(&temp.root()).unwrap();
         assert!(store.head().sequence >= promised.unwrap_or(total));
-        assert_eq!(history(&store).len() as u64, store.head().sequence);
+        assert_eq!(
+            history(&store).len() as u64,
+            store.head().sequence + settled
+        );
         let report = store.check(&mut |_, _| {}).unwrap();
         assert!(report.damages.is_empty(), "{report:?}");
         if let JournalState::Interrupted(journal) = *store.journal() {
             assert!(!history_from(&store, journal.op).is_empty());
-            let mut writer = Writer::open(&temp.root()).unwrap();
-            writer.clear_journal().unwrap();
         }
 
-        total = store.head().sequence;
+        settled += settle(&temp.root()) as u64;
+        total = writer_sequence(&temp.root());
     }
 
     assert!(total > 25, "{total}");

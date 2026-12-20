@@ -1,12 +1,15 @@
 #![allow(dead_code)]
 
-use std::fs;
+use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use sourcemanager::Result;
 use sourcemanager::store::{
-    Branch, FileChange, FileValue, Id, Op, OpKind, State, Store, Timestamp, Writer,
+    Branch, FileChange, FileValue, Id, JournalState, Op, OpKind, State, Store, Timestamp, Writer,
 };
 use sourcemanager::wpath::WPath;
 
@@ -72,7 +75,18 @@ pub fn small_files(label: &str, count: usize) -> Files {
         .collect()
 }
 
+pub fn next_previous(store: &Store) -> Id {
+    match *store.journal() {
+        JournalState::Interrupted(journal) => journal.op,
+        _ => store.head().op,
+    }
+}
+
 pub fn record(writer: &Writer, label: &str, files: &Files) -> Result<Id> {
+    record_after(writer, next_previous(writer), label, files)
+}
+
+pub fn record_after(writer: &Writer, previous: Id, label: &str, files: &Files) -> Result<Id> {
     let state = writer.put(&State {
         current: "main".into(),
         branches: vec![Branch {
@@ -97,7 +111,7 @@ pub fn record(writer: &Writer, label: &str, files: &Files) -> Result<Id> {
 
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     writer.put(&Op {
-        previous: writer.head().op,
+        previous,
         kind: OpKind::Normal,
         time: Timestamp {
             unix_ms: 1_800_000_000_000,
@@ -131,6 +145,83 @@ pub fn append(root: &Path, label: &str, files: &Files) -> Id {
     writer.publish(&op).unwrap();
     writer.finish();
     op
+}
+
+pub fn settle(root: &Path) -> bool {
+    let mut writer = Writer::open(root).unwrap();
+    let is_interrupted = matches!(writer.journal(), JournalState::Interrupted(_));
+    if is_interrupted {
+        let undo = record(&writer, "undo", &Vec::new()).unwrap();
+        writer.write_journal(&undo).unwrap();
+        writer.publish(&undo).unwrap();
+    }
+
+    writer.finish();
+    is_interrupted
+}
+
+pub fn hold_for(path: &Path, time: Duration, work: impl FnOnce()) {
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(time);
+            drop(held);
+        });
+        work();
+    });
+}
+
+pub fn break_index_pages(root: &Path) {
+    for path in index_files(root) {
+        let mut bytes = fs::read(&path).unwrap();
+        let pages_end = bytes.len() - bytes.len() % 4096;
+        for page in (4096..pages_end).step_by(4096) {
+            bytes[page + 10] ^= 1;
+        }
+
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+pub fn peak_memory() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_non_paged: usize,
+        quota_non_paged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    let size = size_of::<ProcessMemoryCounters>() as u32;
+    let mut counters = ProcessMemoryCounters {
+        size,
+        ..ProcessMemoryCounters::default()
+    };
+    let is_read = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0;
+    assert!(is_read, "{}", std::io::Error::last_os_error());
+    counters.peak_pagefile.max(counters.peak_working_set) as u64
 }
 
 pub fn history(store: &Store) -> Vec<String> {

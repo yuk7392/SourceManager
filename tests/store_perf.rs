@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sourcemanager::store::{Id, Ref, Store, Writer, compute_ref, parallel_map};
-use sourcemanager::win;
 use store_support::*;
 
 fn timed<T>(label: &str, work: impl FnOnce() -> T) -> T {
@@ -85,7 +84,7 @@ fn small_files_speed() {
         });
     }
 
-    println!("peak {:.0}MB", win::peak_memory().unwrap() as f64 / 1e6);
+    println!("peak {:.0}MB", peak_memory() as f64 / 1e6);
 }
 
 #[test]
@@ -101,7 +100,7 @@ fn large_file_speed() {
         println!(
             "{label}: {time:?}, {:.2}GB/s, peak {:.0}MB",
             size as f64 / time.as_secs_f64() / 1e9,
-            win::peak_memory().unwrap() as f64 / 1e6
+            peak_memory() as f64 / 1e6
         );
     };
 
@@ -160,7 +159,7 @@ fn million_objects_speed() {
     });
     timed("publish", || publish(&mut writer, "million"));
     timed("finish", || writer.finish());
-    println!("peak {:.0}MB", win::peak_memory().unwrap() as f64 / 1e6);
+    println!("peak {:.0}MB", peak_memory() as f64 / 1e6);
 
     for _ in 0..3 {
         let store = timed("open", || Store::open(&root).unwrap());
@@ -184,5 +183,5 @@ fn million_objects_speed() {
     let store = timed("rebuild", || Store::open(&root).unwrap());
     assert!(!store.contains(&Id([1; 32])).unwrap());
     timed("open after rebuild", || Store::open(&root).unwrap());
-    println!("peak {:.0}MB", win::peak_memory().unwrap() as f64 / 1e6);
+    println!("peak {:.0}MB", peak_memory() as f64 / 1e6);
 }

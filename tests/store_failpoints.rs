@@ -83,13 +83,15 @@ fn verify_after(root: &Path, name: &str) {
         state => panic!("{name}: {state:?}"),
     }
 
-    let mut writer = Writer::open(root).unwrap();
-    writer.clear_journal().unwrap();
-    let op = record(&writer, "after", &new_files()).unwrap();
-    writer.publish(&op).unwrap();
-    writer.finish();
+    let mut labels = expected.to_vec();
+    if settle(root) {
+        labels.extend(["new", "undo"]);
+    }
+
+    let op = append(root, "after", &new_files());
+    labels.push("after");
     let store = Store::open(root).unwrap();
-    assert_eq!(history(&store).len(), expected.len() + 1, "{name}");
+    assert_eq!(history(&store), labels, "{name}");
     assert_holds(&store, &op, &new_files());
     assert_intact(&store);
 }
