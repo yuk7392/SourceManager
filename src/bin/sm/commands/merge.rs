@@ -1,5 +1,6 @@
 use sourcemanager::Result;
 use sourcemanager::repo::{Change, MergeOutcome, Repo};
+use sourcemanager::wpath::quote_for_shell;
 
 use crate::arguments::Arguments;
 use crate::command::{Command, Ending, Group, Takes, misused, open_repo};
@@ -29,18 +30,21 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
             screen.line(format!(
                 "{name}의 내용은 이미 모두 들어 있습니다. 바뀐 것은 없습니다."
             ));
+            say_kept_changes(screen, &repo, &name)?;
             Ok(Ending::Finished)
         }
         MergeOutcome::FastForward { to, changes, .. } => {
             let id = screen.paint(Style::Notice, &to.short());
             screen.line(format!("{name}의 내용을 합쳤습니다: {id}"));
             say_changes(screen, &repo, &changes);
+            say_kept_changes(screen, &repo, &name)?;
             Ok(Ending::Finished)
         }
         MergeOutcome::Merged { commit, changes } => {
             let id = screen.paint(Style::Notice, &commit.short());
             screen.line(format!("{name}의 내용을 합치고 저장했습니다: {id}"));
             say_changes(screen, &repo, &changes);
+            say_kept_changes(screen, &repo, &name)?;
             Ok(Ending::Finished)
         }
         MergeOutcome::Conflicted { .. } => {
@@ -52,9 +56,27 @@ fn run(arguments: &Arguments, screen: &mut Screen) -> Result<Ending> {
                 conflicts::guide(screen, &repo, &merge)?;
             }
 
+            say_kept_changes(screen, &repo, &name)?;
+
             Ok(Ending::NeedsAttention)
         }
     }
+}
+
+fn say_kept_changes(screen: &mut Screen, repo: &Repo, name: &str) -> Result<()> {
+    let count = repo.shelved_changes_of(name)?;
+    if count > 0 {
+        screen.blank();
+        screen.line(format!(
+            "{name} 브랜치에 보관된, 저장하지 않은 변경 {count}개는 합치지 않았습니다."
+        ));
+        screen.hints(&[(
+            "그 변경을 보려면",
+            &format!("sm switch {}", quote_for_shell(name.to_owned())),
+        )]);
+    }
+
+    Ok(())
 }
 
 fn say_changes(screen: &mut Screen, repo: &Repo, changes: &[Change]) {

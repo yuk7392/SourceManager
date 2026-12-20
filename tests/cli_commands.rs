@@ -349,7 +349,13 @@ fn switching_shelves_and_brings_back() {
     project.write("a.txt", "not saved\n");
     project.write("new.txt", "new\n");
     let (before, said) = project.undoes_and_redoes(&["switch", "other"]);
-    has(&said, &["저장하지 않은 변경 2개를 main 브랜치에 보관"]);
+    has(
+        &said,
+        &[
+            "저장하지 않은 변경 2개를 main 브랜치에 보관",
+            "지금 폴더에는 없는 새 파일 1개\n  new.txt\n",
+        ],
+    );
     assert_eq!(project.read("a.txt"), "one\ntwo\nthree\n");
     assert!(!project.exists("new.txt"));
     has(
@@ -584,4 +590,36 @@ fn update_reports_a_failed_connection() {
         let said = project.stopped(&["update", "--check"]);
         has(&said, &["쓰던 프로그램은 그대로입니다"]);
     }
+}
+
+#[test]
+fn a_merge_tells_what_stays_on_the_other_branch() {
+    let project = Project::with_commit("cli-merge-kept");
+    project.ok(&["switch", "-c", "other"]);
+    project.write("b.txt", "saved\n");
+    project.ok(&["commit", "-m", "second"]);
+    project.write("b.txt", "not saved\n");
+    project.ok(&["switch", "main"]);
+    let kept = "other 브랜치에 보관된, 저장하지 않은 변경 1개는 합치지 않았습니다.";
+    has(&project.ok(&["merge", "other"]), &[kept, "sm switch other"]);
+    has(&project.ok(&["merge", "other"]), &["이미 모두", kept]);
+    project.ok(&["switch", "other"]);
+    project.ok(&["switch", "main"]);
+    project.ok(&["branch", "quiet"]);
+    let said = project.ok(&["merge", "quiet"]);
+    assert!(!said.contains("보관된"), "{said}");
+}
+
+#[test]
+fn the_status_warns_while_another_command_runs() {
+    let project = Project::with_commit("cli-running");
+    let warning = "다른 sm 명령이 도는 중입니다";
+    let field = |is_running| format!("\"is_another_command_running\":{is_running}}}\n");
+    let repo = project.repo();
+    let running = repo.begin().unwrap();
+    has(&project.ok(&["status"]), &[warning]);
+    has(&project.ok(&["status", "--json"]), &[&field(true)]);
+    drop(running);
+    assert!(!project.ok(&["status"]).contains(warning));
+    has(&project.ok(&["status", "--json"]), &[&field(false)]);
 }

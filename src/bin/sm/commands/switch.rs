@@ -62,6 +62,14 @@ fn switch(name: &str, include_large: bool, screen: &mut Screen) -> Result<Ending
         ));
     }
 
+    if !outcome.shelved_new_files.is_empty() {
+        screen.line(format!(
+            "함께 보관해서 지금 폴더에는 없는 새 파일 {}개",
+            outcome.shelved_new_files.len()
+        ));
+        words::list_paths(screen, &repo, outcome.shelved_new_files.iter(), words::FEW);
+    }
+
     if outcome.restored_changes > 0 {
         screen.line(format!(
             "이 브랜치에 보관했던 변경 {}개를 되살렸습니다.",

@@ -42,6 +42,15 @@ fn show(screen: &mut Screen, repo: &Repo, status: &Status) -> Result<()> {
     };
     screen.line(format!("지금 브랜치: {branch}{note}"));
     screen.blank();
+    if status.is_another_command_running {
+        screen.line(screen.paint(
+            Style::Bad,
+            "다른 sm 명령이 도는 중입니다. 아래 내용은 바뀌는 도중의 모습일 수 있습니다.",
+        ));
+        screen.line("그 명령이 끝난 뒤 다시 확인하세요.");
+        screen.blank();
+    }
+
     if let Some(interrupted) = &status.interrupted {
         say_interrupted(screen, interrupted);
     }
@@ -165,6 +174,10 @@ fn describe(status: &Status) -> Json {
         (
             "interrupted",
             fields::optional(status.interrupted.as_ref(), describe_interrupted),
+        ),
+        (
+            "is_another_command_running",
+            Json::Bool(status.is_another_command_running),
         ),
     ])
 }
