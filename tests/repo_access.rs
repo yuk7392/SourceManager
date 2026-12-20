@@ -35,7 +35,8 @@ fn files_get_the_access_of_the_folder_they_land_in() {
     let secret = place.path("secret");
     keep_to_oneself(&secret);
     assert!(access_of_new_file(&secret) != access_of_new_file(&place.path("open")));
-    let steps: [(&str, &dyn Fn(&Repo)); 7] = [
+    type Step<'a> = (&'a str, &'a dyn Fn(&Repo));
+    let steps: [Step; 7] = [
         ("switch", &|repo| drop(repo.switch("main", false).unwrap())),
         ("undo", &|repo| drop(repo.undo(false).unwrap())),
         ("redo", &|repo| drop(repo.redo(false).unwrap())),
