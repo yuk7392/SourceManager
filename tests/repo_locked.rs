@@ -377,3 +377,35 @@ fn a_locked_file_with_conflict_marks_is_not_resolved() {
     let outcome = place.repo().resolve(&everything, Resolution::AsIs).unwrap();
     assert!(outcome.unresolved.is_empty());
 }
+
+#[test]
+fn the_status_tells_when_another_command_is_running() {
+    let place = two_branches("status-running");
+    let is_running = || place.repo().status().unwrap().is_another_command_running;
+    assert!(!is_running());
+    let transaction = place.repo().begin().unwrap();
+    assert!(is_running());
+    drop(transaction);
+    assert!(!is_running());
+
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let switching = scope.spawn(|| {
+            for round in 0..40 {
+                let name = if round % 2 == 0 { "b" } else { "main" };
+                while place.repo().switch(name, false).is_err() {}
+            }
+
+            is_over.store(true, Ordering::Relaxed);
+        });
+        while !is_over.load(Ordering::Relaxed) {
+            if let Ok(status) = place.repo().status() {
+                let is_quiet = status.changes.is_empty() && status.unreadable.is_empty();
+                assert!(is_quiet || status.is_another_command_running, "{status:?}");
+            }
+        }
+
+        switching.join().unwrap();
+    });
+    assert!(!is_running());
+}

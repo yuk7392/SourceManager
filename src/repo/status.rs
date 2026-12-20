@@ -40,12 +40,18 @@ pub struct Status {
     pub unreadable: Vec<Unreadable>,
     pub merge: Option<MergeStatus>,
     pub interrupted: Option<Interrupted>,
+    pub is_another_command_running: bool,
 }
 
 impl Repo {
     pub fn status(&self) -> Result<Status> {
         let reading = self.read()?;
+        let store = &reading.store;
+        let was_running = matches!(store.journal(), JournalState::Running(_));
+        let was_in_use = store.is_in_use();
         let survey = self.survey_unsaved(&reading)?;
+        let is_another_command_running =
+            was_running || store.has_moved_on()? || was_in_use && store.is_in_use();
         Ok(Status {
             branch: reading.state.current.clone(),
             head: head_commit(&reading.state)?,
@@ -54,6 +60,7 @@ impl Repo {
             unreadable: survey.unreadable,
             merge: reading.state.merge.as_ref().map(describe_merge),
             interrupted: describe_interrupted(&reading),
+            is_another_command_running,
         })
     }
 

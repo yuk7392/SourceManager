@@ -154,6 +154,15 @@ impl Store {
         &self.journal
     }
 
+    pub fn is_in_use(&self) -> bool {
+        is_lock_held(&self.layout)
+    }
+
+    pub fn has_moved_on(&self) -> Result<bool> {
+        let (head, journal) = read_status(&self.layout, &self.project, false)?;
+        Ok(head != self.head || matches!(journal, JournalState::Running(_)))
+    }
+
     pub fn cache_path(&self) -> PathBuf {
         self.layout.cache()
     }
