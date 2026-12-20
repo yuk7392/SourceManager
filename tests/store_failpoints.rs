@@ -3,6 +3,7 @@
 mod store_support;
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
 use sourcemanager::store::{JournalState, Store, Writer, failpoint};
@@ -364,6 +365,49 @@ fn write_errors_never_pass_for_success_or_lose_the_interrupted_command() {
         settle(&temp.root());
         assert_intact(&Store::open(&temp.root()).unwrap());
     }
+}
+
+#[test]
+#[ignore = "started by other tests"]
+fn opening_child() {
+    match Writer::open(&child_root()) {
+        Ok(_) => println!("outcome=open"),
+        Err(error) => println!("outcome={:?}", error.kind),
+    }
+}
+
+#[test]
+fn nothing_is_removed_before_the_newest_head_is_confirmed() {
+    let temp = TempDir::new("head-settle");
+    create(&temp.root(), "old", &small_files("old", 200));
+    assert!(die_in("change_child", &temp.root(), failpoint::HEAD_FIRST));
+    assert!(temp.root().join("journal").exists());
+    let heads = ["head.a", "head.b"].map(|name| fs::read(temp.root().join(name)).unwrap());
+    assert_ne!(heads[0], heads[1]);
+    let data = temp.root().join("data/000000.dat");
+    let file = fs::OpenOptions::new().write(true).open(&data).unwrap();
+    let length = file.metadata().unwrap().len() + 100;
+    file.set_len(length).unwrap();
+    drop(file);
+
+    for errors in [failpoint::HEAD_SETTLE, failpoint::HEAD_OPEN] {
+        let output = child("opening_child", &temp.root())
+            .env("SM_IO_ERROR", errors)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("outcome=Io"), "{text}");
+        assert!(temp.root().join("journal").exists());
+        assert_eq!(fs::metadata(&data).unwrap().len(), length);
+        for (name, head) in ["head.a", "head.b"].iter().zip(&heads) {
+            assert!(fs::read(temp.root().join(name)).unwrap() == *head);
+        }
+    }
+
+    drop(Writer::open(&temp.root()).unwrap());
+    assert!(!temp.root().join("journal").exists());
+    assert_eq!(fs::metadata(&data).unwrap().len(), length - 100);
+    assert_intact(&Store::open(&temp.root()).unwrap());
 }
 
 #[test]

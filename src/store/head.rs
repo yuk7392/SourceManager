@@ -196,12 +196,26 @@ pub fn write_head(layout: &Layout, project: &ProjectId, head: Head) -> Result<()
 
 pub fn align_sheets(layout: &Layout, project: &ProjectId, head: Head) -> Result<()> {
     let sheets = read_sheets(layout, project)?;
-    for (path, sheet) in layout.heads().iter().zip(sheets) {
-        if sheet != Some(head) {
-            open_sheet(path)
-                .and_then(|file| write_sheet(&file, &head.to_bytes(project)))
-                .map_err(at(path))?;
-        }
+    if sheets == [Some(head); 2] {
+        return Ok(());
+    }
+
+    let paths = layout.heads();
+    let is_newest = |index: &usize| sheets[*index] == Some(head);
+    for path in (0..2).filter(is_newest).map(|index| &paths[index]) {
+        failpoint::error_at(failpoint::HEAD_SETTLE)
+            .and_then(|()| open_sheet(path))
+            .and_then(|file| win::flush_file(&file))
+            .map_err(at(path))?;
+    }
+
+    for path in (0..2)
+        .filter(|index| !is_newest(index))
+        .map(|index| &paths[index])
+    {
+        open_sheet(path)
+            .and_then(|file| write_sheet(&file, &head.to_bytes(project)))
+            .map_err(at(path))?;
     }
 
     Ok(())

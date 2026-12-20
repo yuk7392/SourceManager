@@ -29,6 +29,7 @@ named_points! { ERRORS:
     JOURNAL_PLACE = "journal-place",
     JOURNAL_CONFIRM = "journal-confirm",
     JOURNAL_DELETE = "journal-delete",
+    HEAD_SETTLE = "head-settle",
     HEAD_OPEN = "head-open",
     HEAD_CONFIRM = "head-confirm",
     HEAD_REVERT = "head-revert",
