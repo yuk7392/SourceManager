@@ -2,7 +2,7 @@ use super::history::ancestors;
 use super::names::{check_branch_name, find_commit, is_same};
 use super::transaction::Plan;
 use super::{Repo, find_branch, head_commit, no_such_branch, tree_of};
-use crate::store::{Branch, Commit, Id, State};
+use crate::store::{Branch, Commit, Id, State, Store};
 use crate::work::diff_trees;
 use crate::{Error, Result};
 
@@ -25,12 +25,7 @@ impl Repo {
             } else {
                 Some(store.read(&branch.commit)?)
             };
-            let shelved_changes = if branch.shelf.is_none() {
-                0
-            } else {
-                let tree = commit.as_ref().map_or(Id::NONE, |commit| commit.tree);
-                diff_trees(store, tree, branch.shelf)?.len()
-            };
+            let shelved_changes = count_shelved(store, branch)?;
             Ok(BranchInfo {
                 name: branch.name.clone(),
                 id: branch.commit,
@@ -40,6 +35,12 @@ impl Repo {
             })
         };
         reading.state.branches.iter().map(describe).collect()
+    }
+
+    pub fn shelved_changes_of(&self, name: &str) -> Result<usize> {
+        let reading = self.read()?;
+        find_branch(&reading.state, name)
+            .map_or(Ok(0), |branch| count_shelved(&reading.store, branch))
     }
 
     pub fn create_branch(&self, name: &str, at: Option<&str>) -> Result<Id> {
@@ -86,8 +87,7 @@ impl Repo {
             }
 
             if !branch.shelf.is_none() {
-                let tree = tree_of(store, branch.commit)?;
-                let count = diff_trees(store, tree, branch.shelf)?.len();
+                let count = count_shelved(store, &branch)?;
                 reasons.push(format!("보관된 변경 {count}개"));
             }
 
@@ -130,6 +130,15 @@ impl Repo {
         })?;
         Ok(())
     }
+}
+
+fn count_shelved(store: &Store, branch: &Branch) -> Result<usize> {
+    if branch.shelf.is_none() {
+        return Ok(0);
+    }
+
+    let tree = tree_of(store, branch.commit)?;
+    Ok(diff_trees(store, tree, branch.shelf)?.len())
 }
 
 pub fn refuse_during_merge(state: &State, doing: &str) -> Result<()> {

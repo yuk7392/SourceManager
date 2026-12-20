@@ -1026,3 +1026,22 @@ fn a_switch_names_the_new_files_it_takes_away() {
     let outcome = place.repo().switch("old", false).unwrap();
     assert!(outcome.shelved_new_files.is_empty());
 }
+
+#[test]
+fn changes_kept_on_the_merged_branch_are_counted() {
+    let place = Place::new("repo-merge-shelf");
+    place.write("a", "1");
+    place.commit("1");
+    place.repo().switch_to_new("t").unwrap();
+    place.write("b", "b");
+    place.commit("b");
+    place.write("a", "shelved");
+    place.write("c", "shelved");
+    let id = place.state().branches[1].commit;
+    place.repo().switch("main", false).unwrap();
+    let count = |name: &str| place.repo().shelved_changes_of(name).unwrap();
+    assert_eq!((count("t"), count("T"), count("main")), (2, 2, 0));
+    assert_eq!((count("없음"), count(&id.to_string())), (0, 0));
+    place.repo().merge("t", None).unwrap();
+    assert_eq!(count("t"), 2);
+}
