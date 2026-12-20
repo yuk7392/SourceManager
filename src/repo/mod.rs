@@ -233,7 +233,9 @@ fn branch_mut<'a>(state: &'a mut State, name: &str) -> Result<&'a mut Branch> {
 }
 
 fn no_such_branch(name: &str) -> Error {
-    Error::stopped(format!("그런 브랜치가 없습니다: {name}"))
+    Error::stopped(format!(
+        "그런 브랜치가 없습니다: {name}\n`sm branch`로 이름을 확인하세요."
+    ))
 }
 
 fn head_commit(state: &State) -> Result<Id> {

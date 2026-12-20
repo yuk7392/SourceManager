@@ -198,7 +198,7 @@ fn refuse_unknown_paths(
     }
 
     Err(Error::stopped(format!(
-        "견줄 파일을 찾지 못했습니다.{}",
+        "비교할 파일을 찾지 못했습니다.{}\n이름이 맞는지, 제외된 파일이 아닌지 확인하세요.",
         folder.list(&unknown)
     )))
 }

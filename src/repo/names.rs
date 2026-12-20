@@ -114,7 +114,8 @@ fn find_base(store: &Store, state: &State, name: &str) -> Result<Id> {
     };
     match matches.len() {
         0 => Err(Error::stopped(format!(
-            "그런 브랜치나 commit이 없습니다: {name}"
+            "그런 브랜치나 commit이 없습니다: {name}\n\
+             브랜치는 `sm branch`, commit 번호는 `sm log`로 확인하세요."
         ))),
         1 => Ok(matches.remove(0)),
         _ => {
