@@ -303,8 +303,7 @@ fn wants_color() -> bool {
 }
 
 fn is_closed_pipe(error: &io::Error) -> bool {
-    const ERROR_NO_DATA: i32 = 232;
-    error.kind() == ErrorKind::BrokenPipe || error.raw_os_error() == Some(ERROR_NO_DATA)
+    error.kind() == ErrorKind::BrokenPipe || error.raw_os_error() == Some(win::ERROR_NO_DATA)
 }
 
 fn is_hidden(letter: char) -> bool {

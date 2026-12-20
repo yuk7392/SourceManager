@@ -658,3 +658,37 @@ fn forced_undo_tells_how_to_get_the_content_back() {
         &["다른 명령으로 무언가를 바꾸기 전까지"],
     );
 }
+
+#[test]
+fn an_encoding_change_is_told_only_when_there_is_one() {
+    let project = Project::new("cli-encoding-note");
+    project.write("cp949.txt", "plain\n");
+    project.write("empty.txt", "");
+    project.write("bom.txt", "plain\n");
+    project.ok(&["commit", "-m", "first"]);
+    project.write("cp949.txt", b"plain\n\xB0\xA1\n");
+    project.write("empty.txt", b"\xB0\xA1\n");
+    let said = project.ok(&["diff"]);
+    assert!(!said.contains("인코딩이 바뀌었습니다"), "{said}");
+    project.write("bom.txt", "\u{FEFF}plain\n");
+    has(
+        &project.ok(&["diff", "--", "bom.txt"]),
+        &["UTF-8 → UTF-8 (BOM 있음)"],
+    );
+}
+
+#[test]
+fn a_locked_file_is_named_once() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let project = Project::with_commit("cli-locked-diff");
+    project.write("b.txt", "new\n");
+    let mut options = fs::OpenOptions::new();
+    let _held = options.read(true).share_mode(0).open(project.path("b.txt"));
+    let said = project.ok(&["diff"]);
+    has(
+        &said,
+        &["새 파일  b.txt\n  읽을 수 없습니다: 다른 프로그램"],
+    );
+    assert!(!said.contains(":\\"), "{said}");
+}

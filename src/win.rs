@@ -48,6 +48,7 @@ pub const ERROR_DEV_NOT_EXIST: i32 = 55;
 pub const ERROR_DISK_FULL: i32 = 112;
 pub const ERROR_INVALID_NAME: i32 = 123;
 pub const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
+pub const ERROR_NO_DATA: i32 = 232;
 pub const ERROR_DELETE_PENDING: i32 = 303;
 pub const ERROR_NO_SUCH_DEVICE: i32 = 433;
 pub const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;

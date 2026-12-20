@@ -26,6 +26,7 @@ pub struct DiffOptions {
 pub struct Side {
     pub size: u64,
     pub encoding: Option<Encoding>,
+    pub is_ascii: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,8 +245,7 @@ impl Source {
             Source::Nothing => Ok(None),
             Source::Stored(content) => store.read_file_to_vec(content).map(Some),
             Source::Folder(_) => {
-                let path = folder.path(path);
-                let bytes = std::fs::read(&path).map_err(|error| Error::at_path(&path, &error))?;
+                let bytes = std::fs::read(folder.path(path))?;
                 Ok(Some(bytes))
             }
         }
@@ -268,6 +268,7 @@ fn compare(folder: &Folder, store: &Store, pair: &Pair) -> Result<Option<Compare
             size.map(|size| Side {
                 size,
                 encoding: None,
+                is_ascii: false,
             })
         });
         return Ok(Some(file(sides, Body::TooLarge)));
@@ -293,6 +294,7 @@ fn compare(folder: &Folder, store: &Store, pair: &Pair) -> Result<Option<Compare
         contents[side].as_ref().map(|content| Side {
             size: content.len() as u64,
             encoding: encodings[side],
+            is_ascii: content.is_ascii(),
         })
     });
     if encodings.contains(&Some(Encoding::Binary)) {

@@ -120,13 +120,14 @@ fn show_line(screen: &mut Screen, line: &DiffLine, number_width: usize) {
 
 fn notes(file: &ComparedFile, hunks: &[DiffHunk]) -> Vec<String> {
     let mut notes = Vec::new();
-    let sides =
-        [&file.before, &file.after].map(|side| side.as_ref().and_then(|side| side.encoding));
-    if let [Some(before), Some(after)] = sides
-        && before != after
+    if let (Some(before), Some(after)) = (&file.before, &file.after)
+        && let (Some(old), Some(new)) = (before.encoding, after.encoding)
+        && old != new
+        && !fits_into(before, new)
+        && !fits_into(after, old)
     {
-        let (before, after) = (encoding_name(before), encoding_name(after));
-        notes.push(format!("글자 인코딩이 바뀌었습니다: {before} → {after}"));
+        let (old, new) = (encoding_name(old), encoding_name(new));
+        notes.push(format!("글자 인코딩이 바뀌었습니다: {old} → {new}"));
     }
 
     let ending_of = |kind: LineKind| {
@@ -146,6 +147,14 @@ fn notes(file: &ComparedFile, hunks: &[DiffHunk]) -> Vec<String> {
     }
 
     notes
+}
+
+fn fits_into(side: &Side, encoding: Encoding) -> bool {
+    let keeps_ascii = matches!(
+        encoding,
+        Encoding::Utf8 | Encoding::Cp949 | Encoding::Unknown
+    );
+    side.size == 0 || side.is_ascii && keeps_ascii
 }
 
 fn encoding_name(encoding: Encoding) -> &'static str {
