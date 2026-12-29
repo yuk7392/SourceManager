@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,19 +27,24 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.try.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Try the program
+        id: try
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $ErrorActionPreference = 'Stop'
           $sm = Resolve-Path target/x86_64-pc-windows-msvc/release/sm.exe
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -ne $env:GITHUB_REF_NAME) {
             throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
           }
+
+          "tag=v$version" >> $env:GITHUB_OUTPUT
 
           Get-FileHash $sm -Algorithm SHA256 | Format-List
           $place = Join-Path $env:RUNNER_TEMP 'try'
@@ -66,7 +72,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sm
-      - run: gh release create "$GITHUB_REF_NAME" sm.exe --verify-tag --title "SourceManager ${GITHUB_REF_NAME#v}" --notes "64-bit Windows 10 or later."
+      - run: gh release create "$TAG" sm.exe --target "$GITHUB_SHA" --title "SourceManager ${TAG#v}" --notes "64-bit Windows 10 or later."
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
