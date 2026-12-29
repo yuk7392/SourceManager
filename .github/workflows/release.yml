@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --all-features --no-fail-fast --target x86_64-pc-windows-msvc
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Try the program
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
+          $sm = Resolve-Path target/x86_64-pc-windows-msvc/release/sm.exe
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
+          }
+
+          Get-FileHash $sm -Algorithm SHA256 | Format-List
+          $place = Join-Path $env:RUNNER_TEMP 'try'
+          New-Item -ItemType Directory $place | Set-Location
+          & $sm init
+          Set-Content a.txt 'one'
+          & $sm commit -m first
+          Add-Content a.txt 'two'
+          & $sm commit -m second
+          & $sm undo
+          & $sm redo
+          & $sm verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm
+          path: target/x86_64-pc-windows-msvc/release/sm.exe
+          if-no-files-found: error
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sm
+      - run: gh release create "$GITHUB_REF_NAME" sm.exe --verify-tag --title "SourceManager ${GITHUB_REF_NAME#v}" --notes "64-bit Windows 10 or later."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
